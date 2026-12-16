@@ -16,7 +16,7 @@ def load_env(path=".env"):
 def main():
     load_env()
     p = argparse.ArgumentParser()
-    p.add_argument("--model", default="auto")
+    p.add_argument("--model", default="auto:smart")
     p.add_argument("--prompt", help="Prompt text; reads stdin if omitted")
     p.add_argument("--system", default=None)
     p.add_argument("--timeout", type=int, default=60)

@@ -22,7 +22,7 @@ session stays focused and token-efficient.
    policy is verified and acceptable.
 3. **Single entry point.** Route every request through
    `scripts/call_freellm.py`. Provider choice and fallback are handled by the
-   router (`auto`, `auto:fast`, `auto:smart`, `auto:coding`, or a model name).
+   router (`auto:smart` default, `auto`, `auto:fast`, `auto:coding`, or a model name).
 4. **Rate limits.** On 429/5xx/timeouts the router already fails over between
    providers. The script retries at most twice, then returns a clear error.
    Never loop indefinitely.
@@ -41,8 +41,8 @@ FREELLM_API_KEY=            # unified freellmapi-... key from the dashboard
 2. Run the script:
    ```bash
    python3 .claude/skills/freellm/scripts/call_freellm.py \
-     --model auto:fast --prompt "Summarize: ..."
-   # or pipe a long prompt:  cat notes.txt | python3 .../call_freellm.py --model auto
+     --model auto:smart --prompt "Summarize: ..."
+   # or pipe a long prompt:  cat notes.txt | python3 .../call_freellm.py --model auto:smart
    ```
 3. Review the output; the served model is printed to stderr.
 4. If it fails (router down, no keys, quota exhausted), report the error to
