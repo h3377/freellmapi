@@ -25,7 +25,7 @@ def main():
     prompt = a.prompt or sys.stdin.read()
     if not prompt.strip():
         sys.exit("error: empty prompt")
-    base = os.environ.get("FREELLM_BASE_URL", "http://localhost:3001/v1").rstrip("/")
+    base = os.environ.get("FREELLM_BASE_URL", "http://localhost:31415/v1").rstrip("/")
     key = os.environ.get("FREELLM_API_KEY")
     if not key:
         sys.exit("error: FREELLM_API_KEY is not set (put it in .env)")

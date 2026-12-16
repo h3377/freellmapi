@@ -32,7 +32,7 @@ session stays focused and token-efficient.
 ## Setup
 ```bash
 # .env (git-ignored)
-FREELLM_BASE_URL=http://localhost:3001/v1
+FREELLM_BASE_URL=http://localhost:31415/v1
 FREELLM_API_KEY=            # unified freellmapi-... key from the dashboard
 ```
 
