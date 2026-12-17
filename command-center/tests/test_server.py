@@ -74,6 +74,7 @@ def cc(tmp_path, monkeypatch):
     stub.chmod(stub.stat().st_mode | stat.S_IEXEC)
     monkeypatch.setenv("CC_HOME", str(home))
     monkeypatch.setenv("CC_RUNS", str(tmp_path / "runs"))
+    monkeypatch.setenv("CC_NOTES", str(tmp_path / "notes"))
     monkeypatch.setenv("CC_PORT", PORT)
     monkeypatch.setenv("CC_CLAUDE", str(stub))
     monkeypatch.setenv("CC_JOB_TIMEOUT", "2")
@@ -656,3 +657,67 @@ def test_rerun_refuses_concurrent_calls(cc):
         assert client.post("/api/status/rerun").status_code == 409
     finally:
         server._rerun_lock.release()
+
+
+# ---------------------------------------------------------------- daily widgets
+def test_note_roundtrip_and_todos(cc):
+    server, client, _ = cc
+    r = client.get("/api/note").json()
+    assert r["text"] == "" and r["saved"] is None and r["todos"]["open"] == 0
+    text = "plan\n- [ ] write report\n- [x] call bank\n* [ ] gym\nnot - [ ] inline\n"
+    r = client.put("/api/note", json={"text": text})
+    assert r.status_code == 200 and r.json()["todos"]["open"] == 2 and r.json()["todos"]["done"] == 1
+    r = client.get("/api/note").json()
+    assert r["text"] == text and r["saved"] and r["todos"]["open_items"] == ["write report", "gym"]
+    assert (server.NOTES_DIR / f"{r['date']}.md").read_text(encoding="utf-8") == text
+    assert not list(server.NOTES_DIR.glob("*.tmp"))
+
+
+def test_note_guards(cc, tmp_path):
+    server, client, _ = cc
+    assert client.put("/api/note", json={"text": "x" * (server.MAX_NOTE_CHARS + 1)}).status_code == 422
+    assert client.put("/api/note", json={"text": "a\x00b"}).status_code == 400
+    assert client.put("/api/note", json={"nope": 1}).status_code == 422
+    outside = tmp_path / "outside.md"
+    outside.write_text("keep", encoding="utf-8")
+    server.NOTES_DIR.mkdir(parents=True, exist_ok=True)
+    (server.NOTES_DIR / f"{server._local_today()}.md").symlink_to(outside)
+    assert client.get("/api/note").json()["text"] == ""
+    assert client.put("/api/note", json={"text": "overwrite"}).status_code == 400
+    assert outside.read_text(encoding="utf-8") == "keep"
+    bare = TestClient(server.app, base_url=f"http://127.0.0.1:{PORT}")
+    assert bare.get("/api/note").status_code == 401 and bare.put("/api/note", json={"text": "x"}).status_code == 401
+    assert bare.get("/api/today").status_code == 401
+
+
+def test_today_counts(cc):
+    server, client, home = cc
+    from datetime import datetime, timedelta
+    now = datetime.now().astimezone()
+    _make_run(server, "a" * 32, "ok", time=now.isoformat(timespec="seconds"), skill="plain", status="done")
+    _make_run(server, "b" * 32, "bad", time=now.isoformat(timespec="seconds"), skill="plain", status="failed")
+    _make_run(server, "c" * 32, "old", time=(now - timedelta(days=1, hours=1)).isoformat(timespec="seconds"),
+              skill="plain", status="done")
+    (home / "fresh-note.md").write_text("hi", encoding="utf-8")
+    client.put("/api/note", json={"text": "- [ ] one\n- [ ] two"})
+    d = client.get("/api/today").json()
+    assert d["date"] == now.date().isoformat()
+    assert d["runs"]["total"] == 2 and d["runs"]["done"] == 1 and d["runs"]["failed"] == 1
+    assert d["notes_changed_today"] >= 2  # MASTERMIND_STATUS.md + fresh-note.md
+    assert d["todos"]["open"] == 2
+    names = {r["name"]: r for r in d["routines"]}
+    assert "daily" in names and "broken" not in names and names["daily"]["ran_today"] is False
+    rid = client.post("/api/routines/run", json={"name": "daily"}).json()["job_id"]
+    wait_job(client, rid)
+    d = client.get("/api/today").json()
+    names = {r["name"]: r for r in d["routines"]}
+    assert names["daily"]["ran_today"] is True and names["daily"]["last_status"] == "done"
+    assert d["runs"]["total"] == 3
+
+
+def test_index_has_widgets_and_no_inline_style(cc):
+    _, client, _ = cc
+    html = client.get("/").text
+    for marker in ('id="today-card"', 'id="note-card"', 'id="reset-layout"', "cc-layout-v1"):
+        assert marker in html
+    assert " style=" not in html and "innerHTML" not in html

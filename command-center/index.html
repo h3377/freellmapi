@@ -39,12 +39,51 @@ pre{background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:
 .art small{color:var(--mute);display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 input[type=search]{background:var(--bg);color:var(--text);border:1px solid var(--line);border-radius:8px;padding:6px 8px;font:inherit;min-width:0;flex:1 1 140px}
 .navlink{color:var(--teal);font-size:13px}
+.card h2{display:flex;align-items:baseline;gap:6px}
+.ctrls{margin-inline-start:auto;display:flex;gap:4px}
+.ctrls button{background:transparent;color:var(--mute);border:1px solid var(--line);padding:1px 7px;font-size:12px;font-weight:400;line-height:1.4}
+.ctrls button:hover,.ctrls button:focus-visible{color:var(--teal);border-color:var(--teal)}
+.ctrls .grip{cursor:grab}
+.card.wide{grid-column:1/-1}
+.card.collapsed>*:not(h2){display:none}
+.card.collapsed h2{margin:0}
+.card.dragging{opacity:.4}
+.card.drop-before{box-shadow:-4px 0 0 var(--teal)}
+.clock{font-size:34px;font-weight:700;color:var(--teal);line-height:1.1}
+.dates{color:var(--mute);font-size:13px;margin:4px 0 10px}
+.dates bdi{display:block}
+.tiles{display:grid;grid-template-columns:repeat(3,1fr);gap:8px}
+@media (max-width:480px){.tiles{grid-template-columns:repeat(2,1fr)}}
+.tile{background:var(--panel2);border:1px solid var(--line);border-radius:10px;padding:8px 10px}
+.tile b{display:block;font-size:22px}
+.tile span{color:var(--mute);font-size:12px}
+#note-text{min-height:180px;font-family:ui-monospace,Consolas,monospace;font-size:13px}
 .msg{color:var(--mute);font-size:13px;margin-top:6px}.msg.err{color:var(--red)}
 </style>
 </head>
 <body>
-<header><h1>Command Center · مركز القيادة</h1><span>127.0.0.1 only · local</span><a class="navlink" href="/brain">Second Brain · العقل الثاني →</a></header>
-<main>
+<header><h1>Command Center · مركز القيادة</h1><span>127.0.0.1 only · local</span><a class="navlink" href="/brain">Second Brain · العقل الثاني →</a><button class="ghost" id="reset-layout">Reset layout · إعادة الترتيب</button></header>
+<main id="board">
+  <section class="card" id="today-card">
+    <h2>Today <small>اليوم</small></h2>
+    <div class="clock" id="t-clock">--:--</div>
+    <div class="dates"><bdi id="t-date-en"></bdi><bdi id="t-date-ar" dir="rtl"></bdi></div>
+    <div class="tiles">
+      <div class="tile"><b id="t-runs">0</b><span>runs today · تشغيل</span></div>
+      <div class="tile"><b id="t-ok" class="ok">0</b><span>done · تم</span></div>
+      <div class="tile"><b id="t-bad">0</b><span>failed · فشل</span></div>
+      <div class="tile"><b id="t-rout">0/0</b><span>routines ran · روتينات</span></div>
+      <div class="tile"><b id="t-notes">0</b><span>.claude files changed · ملفات</span></div>
+      <div class="tile"><b id="t-todo">0</b><span>open to-dos · مهام</span></div>
+    </div>
+    <ul id="t-list"></ul>
+    <div class="msg" id="t-msg"></div>
+  </section>
+  <section class="card" id="note-card">
+    <h2>Today's note <small>ملاحظة اليوم</small></h2>
+    <textarea id="note-text" dir="auto" maxlength="20000" placeholder="Notes and to-dos for today. Use - [ ] for a to-do and - [x] when done.&#10;ملاحظات ومهام اليوم"></textarea>
+    <div class="row"><button id="note-save">Save · حفظ</button><span class="msg" id="note-msg"></span></div>
+  </section>
   <section class="card" id="status-card">
     <h2>System Status <small>حالة النظام</small></h2>
     <div class="row">
@@ -258,6 +297,124 @@ async function loadArtifacts() {
 $("a-go").addEventListener("click", loadArtifacts);
 for (const id of ["a-q", "a-name"]) $(id).addEventListener("keydown", (e) => { if (e.key === "Enter") loadArtifacts(); });
 
+// ---------------------------------------------------------------- Today widget
+function tickClock() {
+  const now = new Date();
+  $("t-clock").textContent = now.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  $("t-date-en").textContent = now.toLocaleDateString("en-GB", { weekday: "long", day: "numeric", month: "long", year: "numeric" });
+  let ar = now.toLocaleDateString("ar", { weekday: "long", day: "numeric", month: "long", year: "numeric" });
+  try { ar += " · " + now.toLocaleDateString("ar-SA-u-ca-islamic-umalqura", { day: "numeric", month: "long", year: "numeric" }); } catch (_) {}
+  $("t-date-ar").textContent = ar;
+}
+async function loadToday() {
+  const msg = $("t-msg"); msg.className = "msg"; msg.textContent = "";
+  try {
+    const d = await api("/api/today");
+    $("t-runs").textContent = d.runs.total;
+    $("t-ok").textContent = d.runs.done;
+    $("t-bad").textContent = d.runs.failed + d.runs.error + d.runs.timeout;
+    const enabled = d.routines.filter((r) => r.enabled);
+    $("t-rout").textContent = enabled.filter((r) => r.ran_today).length + "/" + enabled.length;
+    $("t-notes").textContent = d.notes_changed_today;
+    $("t-todo").textContent = d.todos.open;
+    const list = $("t-list"); list.replaceChildren();
+    for (const r of enabled) {
+      const state = r.ran_today ? (r.last_status || "ran") : "not yet";
+      list.append(el("li", {}, el("span", { text: r.name + (r.schedule ? " · " + r.schedule : "") }),
+        el("span", { class: "st", text: state })));
+    }
+    for (const t of d.todos.open_items) list.append(el("li", {}, el("span", { text: "☐ " + t }), el("span", { class: "st", text: "to-do" })));
+  } catch (e) { msg.className = "msg err"; msg.textContent = e.message; }
+}
+
+// ---------------------------------------------------------------- Today's note
+let noteSaved = "";
+async function loadNote() {
+  try {
+    const d = await api("/api/note");
+    $("note-text").value = d.text; noteSaved = d.text;
+    $("note-msg").textContent = d.saved ? "Saved " + d.saved + " · " + d.date : d.date;
+  } catch (e) { $("note-msg").className = "msg err"; $("note-msg").textContent = e.message; }
+}
+async function saveNote() {
+  const text = $("note-text").value, m = $("note-msg");
+  if (text === noteSaved) return;
+  m.className = "msg"; m.textContent = "Saving…";
+  try {
+    const d = await api("/api/note", { method: "PUT", body: JSON.stringify({ text }) });
+    noteSaved = text; m.textContent = "Saved " + d.saved; $("t-todo").textContent = d.todos.open; loadToday();
+  } catch (e) { m.className = "msg err"; m.textContent = e.message; }
+}
+$("note-save").addEventListener("click", saveNote);
+$("note-text").addEventListener("blur", saveNote);
+$("note-text").addEventListener("keydown", (e) => { if ((e.ctrlKey || e.metaKey) && e.key === "s") { e.preventDefault(); saveNote(); } });
+window.addEventListener("beforeunload", (e) => { if ($("note-text").value !== noteSaved) e.preventDefault(); });
+
+// ---------------------------------------------------------------- layout: reorder, widen, collapse
+const LAYOUT_KEY = "cc-layout-v1";
+const board = $("board");
+const cards = () => [...board.querySelectorAll(":scope > section.card")];
+function saveLayout() {
+  const layout = { order: cards().map((c) => c.id),
+    wide: cards().filter((c) => c.classList.contains("wide")).map((c) => c.id),
+    collapsed: cards().filter((c) => c.classList.contains("collapsed")).map((c) => c.id) };
+  try { localStorage.setItem(LAYOUT_KEY, JSON.stringify(layout)); } catch (_) {}
+}
+function applyLayout() {
+  let layout = null;
+  try { layout = JSON.parse(localStorage.getItem(LAYOUT_KEY) || "null"); } catch (_) {}
+  if (!layout || !Array.isArray(layout.order)) return;
+  for (const id of layout.order) { const c = document.getElementById(id); if (c && c.parentElement === board) board.append(c); }
+  for (const c of cards()) {
+    c.classList.toggle("wide", (layout.wide || []).includes(c.id));
+    c.classList.toggle("collapsed", (layout.collapsed || []).includes(c.id));
+  }
+}
+function move(card, delta) {
+  const list = cards(), i = list.indexOf(card), j = i + delta;
+  if (j < 0 || j >= list.length) return;
+  if (delta < 0) board.insertBefore(card, list[j]); else board.insertBefore(card, list[j].nextSibling);
+  saveLayout();
+}
+let dragged = null;
+for (const card of cards()) {
+  const grip = el("button", { class: "grip", text: "⠿", title: "Drag, or use arrow keys to move · اسحب للنقل" });
+  grip.setAttribute("aria-label", "Move widget (arrow keys)");
+  const wide = el("button", { text: "↔", title: "Full width · عرض كامل" });
+  wide.setAttribute("aria-label", "Toggle full width");
+  const fold = el("button", { text: "–", title: "Collapse · طي" });
+  fold.setAttribute("aria-label", "Collapse or expand");
+  card.querySelector("h2").append(el("span", { class: "ctrls" }, grip, wide, fold));
+  wide.addEventListener("click", () => { card.classList.toggle("wide"); saveLayout(); });
+  fold.addEventListener("click", () => { card.classList.toggle("collapsed"); fold.textContent = card.classList.contains("collapsed") ? "+" : "–"; saveLayout(); });
+  grip.addEventListener("keydown", (e) => {
+    const back = ["ArrowUp", "ArrowLeft"].includes(e.key), fwd = ["ArrowDown", "ArrowRight"].includes(e.key);
+    if (back || fwd) { e.preventDefault(); move(card, back ? -1 : 1); grip.focus(); }
+  });
+  grip.addEventListener("pointerdown", () => { card.draggable = true; });
+  card.addEventListener("dragstart", (e) => { dragged = card; card.classList.add("dragging"); e.dataTransfer.effectAllowed = "move"; });
+  card.addEventListener("dragend", () => {
+    card.draggable = false; card.classList.remove("dragging"); dragged = null;
+    for (const c of cards()) c.classList.remove("drop-before");
+    saveLayout();
+  });
+  card.addEventListener("dragover", (e) => {
+    if (!dragged || dragged === card) return;
+    e.preventDefault();
+    for (const c of cards()) c.classList.remove("drop-before");
+    card.classList.add("drop-before");
+  });
+  card.addEventListener("drop", (e) => {
+    if (!dragged || dragged === card) return;
+    e.preventDefault(); board.insertBefore(dragged, card);
+  });
+}
+applyLayout();
+for (const c of cards()) { const f = c.querySelector(".ctrls button:last-child"); f.textContent = c.classList.contains("collapsed") ? "+" : "–"; }
+$("reset-layout").addEventListener("click", () => { try { localStorage.removeItem(LAYOUT_KEY); } catch (_) {} location.reload(); });
+
+tickClock(); setInterval(tickClock, 15000);
+loadToday(); loadNote(); setInterval(loadToday, 60000);
 loadStatus(); loadSkills(); loadRoutines(); loadArtifacts();
 </script>
 </body>

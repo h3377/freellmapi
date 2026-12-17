@@ -68,6 +68,11 @@ Cockpit view of your `.claude` folder: a link graph plus panels for notes/links,
 - **Stop:** while a skill or routine runs (from the page), a Stop button appears. It kills the running `claude` or fetch script; the run ends as `stopped` (audit `exit=stopped`) and the lock is released. Runs started from `run_routine.py` stop with Ctrl+C instead.
 - **Save as routine:** on each skill card, saves the current model, effort and task as `routines\<name>.json` (read-only runs, enabled, no fetch step; add `fetch` by hand). It asks before overwriting an existing file and refuses duplicate names.
 
+## Daily widgets (top of the dashboard)
+- **Today · اليوم:** live clock, the date in English and Arabic with the Hijri (Umm al-Qura) date, and tiles for today's runs (done / failed), routines that ran today out of those enabled, `.claude` notes changed since midnight, and open to-dos from today's note. Refreshes every minute.
+- **Today's note · ملاحظة اليوم:** one plain-text note per day, saved to `command-center\notes\YYYY-MM-DD.md` (change with `CC_NOTES`). Saves on the Save button, Ctrl+S, or leaving the box. Lines like `- [ ] task` count as open to-dos, `- [x] task` as done. Max 20,000 characters; the folder is git-ignored.
+- **Layout:** every card has ⠿ (drag, or focus it and use the arrow keys to move), ↔ (full width) and – (collapse). The layout is kept in this browser only (localStorage); **Reset layout** restores the default.
+
 ## Security notes
 - The task text is sent to `claude` on **stdin**, never on the command line. On Windows `claude` is often a `.cmd` shim that runs through `cmd.exe`, which would treat `&`, `|`, `"` and newlines in a command-line argument as syntax. Only fixed words (model, tool names, one fixed instruction) are on the command line.
 - Stop and timeout kill the whole process tree (`taskkill /T` on Windows), so a `.cmd` shim cannot leave `claude` running.

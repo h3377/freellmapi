@@ -38,6 +38,7 @@ MASTERMIND_PS1 = CC_HOME / "Mastermind.ps1"
 RUNS_DIR = Path(os.environ.get("CC_RUNS", APP_DIR / "runs")).resolve()
 AUDIT_LOG = RUNS_DIR / "audit.log"
 ROUTINES_DIR = CC_HOME / "routines"
+NOTES_DIR = Path(os.environ.get("CC_NOTES", APP_DIR / "notes")).resolve()
 
 PORT = int(os.environ.get("CC_PORT", "5500"))
 CLAUDE_BIN = os.environ.get("CC_CLAUDE", "claude")
@@ -67,6 +68,9 @@ ROUTINE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 _.-]{0,63}$")
 SKILL_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 _.-]{0,79}$")
 LOCK_STALE_S = JOB_TIMEOUT_S + FETCH_TIMEOUT_S + 60
 MAX_KEPT_JOBS = 50
+MAX_NOTE_CHARS = 20000
+TODO_OPEN_RE = re.compile(r"^\s*[-*+]\s+\[ \]\s+(.+)$", re.M)
+TODO_DONE_RE = re.compile(r"^\s*[-*+]\s+\[[xX]\]\s+", re.M)
 CLAUDE_FIXED_ARG = "Follow the task given on standard input."
 READ_ONLY_TOOLS = ["Read", "Grep"]
 WRITE_TOOLS = ["Read", "Grep", "Edit", "Bash"]
@@ -901,6 +905,101 @@ def api_artifact(artifact_id: str) -> dict[str, Any]:
         raise HTTPException(404, "unknown artifact")
     meta, body = _split_front_matter(_read_capped(path, MAX_ARTIFACT_READ))
     return {"id": artifact_id, "meta": meta, "body": body}
+
+
+# --------------------------------------------------------------------------- daily widgets
+def _local_today() -> str:
+    return datetime.now().astimezone().date().isoformat()
+
+
+def _note_path(day: str) -> Path:
+    return NOTES_DIR / f"{day}.md"
+
+
+def _read_note(day: str) -> str:
+    path = _note_path(day)
+    if path.is_symlink() or not path.is_file():
+        return ""
+    return _read_capped(path, MAX_NOTE_CHARS * 4)
+
+
+def _todos(text: str) -> dict[str, Any]:
+    open_items = [m.group(1).strip()[:120] for m in TODO_OPEN_RE.finditer(text)]
+    return {"open": len(open_items), "done": len(TODO_DONE_RE.findall(text)), "open_items": open_items[:8]}
+
+
+@app.get("/api/today")
+def api_today() -> dict[str, Any]:
+    today = _local_today()
+    runs: list[dict[str, Any]] = []
+    cutoff = time.time() - 2 * DAY
+    for path in _artifact_files():
+        if path.stat().st_mtime < cutoff:
+            break  # files are newest first
+        meta, _ = _split_front_matter(_read_capped(path, 2048))
+        try:
+            when = datetime.fromisoformat(meta.get("time", "")).astimezone()
+        except ValueError:
+            when = datetime.fromtimestamp(path.stat().st_mtime).astimezone()
+        if when.date().isoformat() != today:
+            continue
+        runs.append({"id": path.stem, "time": when.strftime("%H:%M"), "skill": meta.get("skill", ""),
+                     "routine": meta.get("routine", ""), "status": meta.get("status", "unknown")})
+    counts = {k: sum(1 for r in runs if r["status"] == k) for k in ("done", "failed", "error", "timeout", "stopped")}
+    routines = []
+    for r in scan_routines():
+        if r["error"]:
+            continue
+        last = last_run_for(r["name"])
+        ran_today = False
+        if last:
+            try:
+                ran_today = datetime.fromisoformat(last["time"]).astimezone().date().isoformat() == today
+            except ValueError:
+                pass
+        routines.append({"name": r["name"], "schedule": r["schedule"], "enabled": r["enabled"],
+                         "ran_today": ran_today, "last_status": last["status"] if (last and ran_today) else None})
+    start_of_day = datetime.fromisoformat(today).astimezone().timestamp()
+    changed = 0
+    for pattern in BRAIN_GLOBS:
+        for path in CC_HOME.glob(pattern):
+            try:
+                if path.is_file() and not path.is_symlink() and path.stat().st_mtime >= start_of_day \
+                        and not path.relative_to(CC_HOME).as_posix().startswith("command-center/"):
+                    changed += 1
+            except OSError:
+                continue
+    return {"date": today, "runs": {"total": len(runs), **counts, "items": runs[:8]},
+            "routines": routines, "notes_changed_today": changed, "todos": _todos(_read_note(today))}
+
+
+class NoteRequest(BaseModel):
+    text: str = Field(max_length=MAX_NOTE_CHARS)
+
+
+@app.get("/api/note")
+def api_note_get() -> dict[str, Any]:
+    today = _local_today()
+    text = _read_note(today)
+    path = _note_path(today)
+    saved = datetime.fromtimestamp(path.stat().st_mtime).astimezone().strftime("%H:%M") if path.is_file() else None
+    return {"date": today, "text": text, "saved": saved, "todos": _todos(text)}
+
+
+@app.put("/api/note")
+def api_note_put(req: NoteRequest) -> dict[str, Any]:
+    if "\x00" in req.text:
+        raise HTTPException(400, "bad text")
+    today = _local_today()
+    NOTES_DIR.mkdir(parents=True, exist_ok=True)
+    target = _note_path(today)
+    if target.is_symlink():
+        raise HTTPException(400, "note file is a link")
+    tmp = target.with_suffix(".md.tmp")
+    tmp.unlink(missing_ok=True)
+    tmp.write_text(req.text, encoding="utf-8", newline="\n")
+    os.replace(tmp, target)
+    return {"date": today, "saved": datetime.now().astimezone().strftime("%H:%M"), "todos": _todos(req.text)}
 
 
 @app.post("/api/jobs/{job_id}/stop")
