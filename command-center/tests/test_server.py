@@ -416,3 +416,74 @@ def test_windows_launcher_files():
     assert "start-command-center.ps1" in bat and "-NoProfile" in bat and "\r\n" in bat
     assert "127.0.0.1" in ps1 and "server.py" in ps1
     assert "Invoke-Expression" not in ps1 and "iex " not in ps1.lower()
+
+
+def _brain_home(home):
+    (home / "CLAUDE.md").write_text("Main. Uses `secret-checker` and [[Rules A]] and [[ghost note]] and [[ghost note]].\n", encoding="utf-8")
+    (home / "rules").mkdir()
+    (home / "rules" / "rules-a.md").write_text("See [b](rules-b.md) and skills/plain.\n", encoding="utf-8")
+    (home / "rules" / "rules-b.md").write_text("Back to [[CLAUDE]].\n", encoding="utf-8")
+    (home / "rules" / "lonely.md").write_text("nothing links here\n", encoding="utf-8")
+    (home / "agents").mkdir()
+    (home / "agents" / "reviewer-agent.md").write_text("Uses secret-checker.\n", encoding="utf-8")
+    (home / "command-center").mkdir(exist_ok=True)
+    (home / "command-center" / "README.md").write_text("[[CLAUDE]] must be excluded\n", encoding="utf-8")
+
+
+def test_brain_graph_and_metrics(cc):
+    import os
+    server, client, home = cc
+    _brain_home(home)
+    old = time.time() - 120 * 86400
+    os.utime(home / "rules" / "lonely.md", (old, old))
+    d = client.get("/api/brain").json()
+    ids = {n["id"]: i for i, n in enumerate(d["nodes"])}
+    assert "command-center/README.md" not in ids
+    assert {"CLAUDE.md", "rules/rules-a.md", "rules/rules-b.md", "rules/lonely.md", "agents/reviewer-agent.md",
+            "skills/secret-checker/SKILL.md", "skills/plain/SKILL.md", "MASTERMIND_STATUS.md"} <= set(ids)
+    edges = {tuple(e) for e in d["edges"]}
+    has = lambda a, b: (min(ids[a], ids[b]), max(ids[a], ids[b])) in edges
+    assert has("CLAUDE.md", "skills/secret-checker/SKILL.md")      # name mention
+    assert has("CLAUDE.md", "rules/rules-a.md")                    # wikilink with different case
+    assert has("rules/rules-a.md", "rules/rules-b.md")             # markdown link
+    assert has("rules/rules-a.md", "skills/plain/SKILL.md")        # path reference
+    assert has("rules/rules-b.md", "CLAUDE.md")                    # [[CLAUDE]]
+    assert has("agents/reviewer-agent.md", "skills/secret-checker/SKILL.md")
+    m = d["metrics"]
+    assert m["notes"] == len(d["nodes"]) and m["links"] == len(d["edges"])
+    assert "rules/lonely.md" in d["orphan_list"] and m["orphans"] >= 2  # lonely + MASTERMIND_STATUS.md
+    assert m["stale"] == 1
+    assert d["missing"][0] == {"name": "ghost-note", "count": 2}
+    assert d["clusters"]["rule"] == 3 and d["clusters"]["skill"] == 2
+    assert any("ghost-note" in a for a in d["actions"]) and any("orphan" in a for a in d["actions"])
+    assert 0 <= m["maturity"] <= 100
+
+
+def test_brain_velocity(cc):
+    import os
+    server, client, home = cc
+    now = time.time()
+    for p in (home / "skills" / "plain" / "SKILL.md", home / "skills" / "secret-checker" / "SKILL.md"):
+        os.utime(p, (now - 10 * 86400, now - 10 * 86400))   # previous week
+    os.utime(home / "MASTERMIND_STATUS.md", (now - 3600, now - 3600))  # this week
+    m = client.get("/api/brain").json()["metrics"]
+    assert m["recent_7d"] == 1 and m["velocity"] == -50  # 1 now vs 2 before
+
+
+def test_brain_ignores_symlinks_and_guards(cc, tmp_path):
+    server, client, home = cc
+    outside = tmp_path / "outside.md"
+    outside.write_text("secret outside", encoding="utf-8")
+    (home / "link.md").symlink_to(outside)
+    ids = [n["id"] for n in client.get("/api/brain").json()["nodes"]]
+    assert "link.md" not in ids
+    assert client.get("/api/brain", headers={"X-Token": "bad"}).status_code == 401
+    assert client.get("/api/brain", headers={"Host": "evil"}).status_code == 403
+
+
+def test_brain_page_served(cc):
+    server, client, _ = cc
+    r = client.get("/brain")
+    assert r.status_code == 200 and server.TOKEN in r.text and "__NONCE__" not in r.text
+    assert "script-src 'nonce-" in r.headers["content-security-policy"]
+    assert "/brain" in client.get("/").text

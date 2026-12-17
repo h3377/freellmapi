@@ -54,3 +54,9 @@ Double-click `start-command-center.bat` (runs `start-command-center.ps1`): opens
 
 ## Replit skill
 `examples\skills\replit\` uses the Replit connector already connected to your Claude account (tool names `mcp__Replit__*`; edit `tools.json` if yours differ, check with `/mcp` in Claude Code). Read-only: find apps, list/read files, publish status. Create/update/publish only with *Allow changes* + confirm. The Command Center stores no token and never reads `.env`; if the connector is missing locally, connect it in Claude instead of adding a token here. I did not use `cli-printing-press`: it is not something I could inspect, and the connector makes it unnecessary.
+
+## Second Brain (`/brain`, linked from the header)
+Cockpit view of your `.claude` folder: a link graph plus panels for notes/links, orphans, maturity (share of notes with 2+ links), velocity (notes changed in the last 7 days vs the 7 before), clusters, top hubs, missing notes and next actions.
+- Files read (read-only, no symlinks, max 500): root `*.md` (incl. `CLAUDE.md`), `rules\**`, `skills\*\SKILL.md`, `agents\**`, `commands\**`. `command-center\` itself is excluded.
+- Links found: `[[wikilinks]]` (case/space/hyphen-insensitive), `[text](file.md)`, `skills/<name>`-style path references, and mentions of skill/agent names (5+ characters). `[[x]]` with no matching note counts as a missing note.
+- Hover a node to see its path and highlight its links. Colours: claude, rule, skill, agent, command, doc.

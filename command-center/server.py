@@ -490,8 +490,17 @@ class RunRequest(BaseModel):
 # --------------------------------------------------------------------------- routes
 @app.get("/", response_class=HTMLResponse)
 async def index() -> HTMLResponse:
+    return _page("index.html")
+
+
+@app.get("/brain", response_class=HTMLResponse)
+async def brain_page() -> HTMLResponse:
+    return _page("brain.html")
+
+
+def _page(name: str) -> HTMLResponse:
     nonce = secrets.token_urlsafe(16)
-    html = (APP_DIR / "index.html").read_text(encoding="utf-8")
+    html = (APP_DIR / name).read_text(encoding="utf-8")
     html = html.replace("__TOKEN__", TOKEN).replace("__NONCE__", nonce)
     csp = (
         "default-src 'none'; connect-src 'self'; img-src 'self' data:; "
@@ -617,6 +626,141 @@ def _artifact_files() -> list[Path]:
     files = [p for p in RUNS_DIR.glob("*.md") if ARTIFACT_ID_RE.match(p.stem) and p.is_file() and not p.is_symlink()]
     files.sort(key=lambda p: p.stat().st_mtime, reverse=True)
     return files[:MAX_ARTIFACT_SCAN]
+
+
+# --------------------------------------------------------------------------- second brain
+BRAIN_MAX_FILES = 500
+BRAIN_MAX_EDGES = 5000
+BRAIN_READ_BYTES = 128 * 1024
+BRAIN_GLOBS = ["*.md", "rules/**/*.md", "skills/*/SKILL.md", "agents/**/*.md", "commands/**/*.md"]
+WIKILINK_RE = re.compile(r"\[\[([^\]\n]{1,120})\]\]")
+MDLINK_RE = re.compile(r"\]\(([^)\s#]{1,200}\.md)(?:#[^)]*)?\)")
+PATHREF_RE = re.compile(r"(?<![\w/.-])(?:skills|agents|rules|commands)/([\w.-]{2,80})")
+DAY = 86400
+
+
+def _brain_norm(text: str) -> str:
+    return re.sub(r"[\s_-]+", "-", text.strip().lower())
+
+
+def _brain_kind(rel: str) -> str:
+    first = rel.split("/", 1)[0]
+    if rel == "CLAUDE.md":
+        return "claude"
+    return {"rules": "rule", "skills": "skill", "agents": "agent", "commands": "command"}.get(first, "doc")
+
+
+def scan_brain() -> dict[str, Any]:
+    files: dict[str, Path] = {}
+    for pattern in BRAIN_GLOBS:
+        for path in CC_HOME.glob(pattern):
+            if path.is_symlink() or not path.is_file():
+                continue
+            rel = path.relative_to(CC_HOME).as_posix()
+            if rel.startswith("command-center/"):
+                continue
+            files[rel] = path
+            if len(files) >= BRAIN_MAX_FILES:
+                break
+    rels = sorted(files)
+    nodes: list[dict[str, Any]] = []
+    for rel in rels:
+        kind = _brain_kind(rel)
+        parts = rel.split("/")
+        label = parts[1] if kind == "skill" else (Path(rel).stem)
+        nodes.append({"id": rel, "label": label, "kind": kind, "mtime": files[rel].stat().st_mtime})
+    by_key: dict[str, int] = {}
+    for i, n in enumerate(nodes):
+        for key in (_brain_norm(n["label"]), _brain_norm(Path(n["id"]).stem), _brain_norm(n["id"][:-3])):
+            by_key.setdefault(key, i)
+    by_path = {n["id"]: i for i, n in enumerate(nodes)}
+    named = {n["label"].lower(): i for i, n in enumerate(nodes)
+             if n["kind"] in ("skill", "agent") and len(n["label"]) >= 5}
+    name_re = None
+    if named:
+        alts = "|".join(re.escape(k) for k in sorted(named, key=len, reverse=True))
+        name_re = re.compile(r"(?<![\w-])(" + alts + r")(?![\w-])", re.I)
+
+    edges: set[tuple[int, int]] = set()
+    dangling: dict[str, int] = {}
+    for i, n in enumerate(nodes):
+        text = _read_capped(files[n["id"]], BRAIN_READ_BYTES)
+        found: set[int] = set()
+        for m in WIKILINK_RE.finditer(text):
+            target = _brain_norm(re.split(r"[|#]", m.group(1), maxsplit=1)[0])
+            if not target:
+                continue
+            if target in by_key:
+                found.add(by_key[target])
+            else:
+                dangling[target[:60]] = dangling.get(target[:60], 0) + 1
+        base = Path(n["id"]).parent
+        for m in MDLINK_RE.finditer(text):
+            if "://" in m.group(1):
+                continue
+            norm = os.path.normpath((base / m.group(1)).as_posix()).replace("\\", "/")
+            if norm in by_path:
+                found.add(by_path[norm])
+        for m in PATHREF_RE.finditer(text):
+            seg = _brain_norm(m.group(1).removesuffix(".md"))
+            if seg in by_key:
+                found.add(by_key[seg])
+        if name_re:
+            for m in name_re.finditer(text):
+                found.add(named[m.group(1).lower()])
+        for j in found:
+            if j != i:
+                edges.add((min(i, j), max(i, j)))
+        if len(edges) >= BRAIN_MAX_EDGES:
+            break
+    edge_list = sorted(edges)[:BRAIN_MAX_EDGES]
+    degree = [0] * len(nodes)
+    for a, b in edge_list:
+        degree[a] += 1
+        degree[b] += 1
+    for i, n in enumerate(nodes):
+        n["degree"] = degree[i]
+
+    now = time.time()
+    total = len(nodes)
+    recent = sum(1 for n in nodes if now - n["mtime"] <= 7 * DAY)
+    prev = sum(1 for n in nodes if 7 * DAY < now - n["mtime"] <= 14 * DAY)
+    velocity = max(-999, min(999, round((recent - prev) / max(prev, 1) * 100))) if (recent or prev) else 0
+    orphans = [n["id"] for n in nodes if n["degree"] == 0]
+    stale = sum(1 for n in nodes if now - n["mtime"] > 90 * DAY)
+    clusters: dict[str, int] = {}
+    for n in nodes:
+        clusters[n["kind"]] = clusters.get(n["kind"], 0) + 1
+    hubs = sorted(nodes, key=lambda n: (-n["degree"], n["id"]))[:8]
+    missing = sorted(dangling.items(), key=lambda kv: (-kv[1], kv[0]))[:8]
+    actions: list[str] = []
+    if orphans:
+        actions.append(f"Link {len(orphans)} orphan note(s): " + ", ".join(Path(o).stem for o in orphans[:3]))
+    for name, count in missing[:2]:
+        actions.append(f"Create note '{name}' (referenced {count}x)")
+    if stale:
+        actions.append(f"Review {stale} note(s) untouched for 90+ days")
+    return {
+        "nodes": [{"id": n["id"], "label": n["label"], "kind": n["kind"], "degree": n["degree"],
+                   "mtime": int(n["mtime"])} for n in nodes],
+        "edges": [[a, b] for a, b in edge_list],
+        "metrics": {
+            "notes": total, "links": len(edge_list), "orphans": len(orphans),
+            "maturity": round(100 * sum(1 for d in degree if d >= 2) / total) if total else 0,
+            "avg_links": round(2 * len(edge_list) / total, 2) if total else 0,
+            "recent_7d": recent, "velocity": velocity, "stale": stale,
+        },
+        "clusters": clusters,
+        "hubs": [{"id": h["id"], "label": h["label"], "degree": h["degree"]} for h in hubs],
+        "orphan_list": orphans[:8],
+        "missing": [{"name": k, "count": v} for k, v in missing],
+        "actions": actions,
+    }
+
+
+@app.get("/api/brain")
+async def api_brain() -> dict[str, Any]:
+    return scan_brain()
 
 
 @app.get("/api/artifacts")

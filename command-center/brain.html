@@ -1,0 +1,159 @@
+<!DOCTYPE html>
+<html lang="en" dir="auto">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Second Brain · العقل الثاني</title>
+<meta name="cc-token" content="__TOKEN__">
+<style nonce="__NONCE__">
+:root{--bg:#0b0e14;--panel:#121722;--line:#243044;--text:#e6ebf2;--mute:#8896ad;--teal:#5fd1c0;--amber:#f0b45a;--red:#ef7a7a;--blue:#6aa6ff;--violet:#b48cff;--green:#6fd08c}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font:14px/1.45 system-ui,"Segoe UI",Tahoma,sans-serif}
+header{display:flex;gap:14px;align-items:baseline;padding:12px 20px;border-bottom:1px solid var(--line);flex-wrap:wrap}
+header h1{margin:0;font-size:16px;letter-spacing:.18em;color:var(--teal)}
+header a{color:var(--mute);font-size:13px}
+.grid{display:grid;grid-template-columns:200px minmax(0,1fr) 280px;gap:14px;padding:14px 20px}
+@media(max-width:900px){.grid{grid-template-columns:1fr}}
+.col{display:flex;flex-direction:column;gap:12px;min-width:0}
+.panel{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:12px}
+.panel h3{margin:0 0 8px;font-size:11px;letter-spacing:.14em;text-transform:uppercase;color:var(--mute);font-weight:600}
+.big{font-size:38px;font-weight:700;line-height:1}
+.sub{color:var(--mute);font-size:12px}
+.teal{color:var(--teal)}.amber{color:var(--amber)}.red{color:var(--red)}.green{color:var(--green)}
+#cv{width:100%;height:560px;background:radial-gradient(circle at 50% 50%,#101826,#0b0e14);border:1px solid var(--line);border-radius:10px;display:block}
+ul{list-style:none;margin:0;padding:0}
+li{display:flex;justify-content:space-between;gap:8px;padding:3px 0;border-bottom:1px solid #1a2231;font-size:13px}
+li span:first-child{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+li span:last-child{color:var(--mute)}
+.legend{display:flex;gap:10px;flex-wrap:wrap;font-size:12px;color:var(--mute);margin-top:6px}
+.dot{display:inline-block;width:9px;height:9px;border-radius:50%;margin-inline-end:4px}
+.actions{grid-column:1/-1}
+.actions li{justify-content:flex-start;gap:10px}
+.actions b{color:var(--teal);font-size:11px;letter-spacing:.1em}
+#tip{position:fixed;pointer-events:none;background:#000c;border:1px solid var(--line);border-radius:6px;padding:4px 8px;font-size:12px;display:none}
+.msg{color:var(--red);padding:8px 20px}
+</style>
+</head>
+<body>
+<header><h1>SECOND BRAIN · العقل الثاني</h1><a href="/">← Command Center</a><span class="sub" id="stamp"></span></header>
+<div class="msg" id="err"></div>
+<div class="grid">
+  <div class="col">
+    <div class="panel"><h3>Notes</h3><div class="big teal" id="m-notes">–</div><div class="sub" id="m-links"></div></div>
+    <div class="panel"><h3>Orphans · معزولة</h3><div class="big amber" id="m-orph">–</div><div class="sub">notes with no links</div></div>
+    <div class="panel"><h3>Maturity · النضج</h3><div class="big amber" id="m-mat">–</div><div class="sub" id="m-avg"></div></div>
+    <div class="panel"><h3>Velocity · السرعة</h3><div class="big green" id="m-vel">–</div><div class="sub" id="m-rec"></div></div>
+  </div>
+  <div class="col">
+    <canvas id="cv" width="900" height="560"></canvas>
+    <div class="legend" id="legend"></div>
+  </div>
+  <div class="col">
+    <div class="panel"><h3>Clusters</h3><ul id="clusters"></ul></div>
+    <div class="panel"><h3>Top hubs · الأكثر ترابطاً</h3><ul id="hubs"></ul></div>
+    <div class="panel"><h3>Missing notes · ناقصة</h3><ul id="missing"></ul></div>
+    <div class="panel"><h3>Orphan notes</h3><ul id="orphans"></ul></div>
+  </div>
+  <div class="panel actions"><h3>Next actions · الخطوات التالية</h3><ul id="actions"></ul></div>
+</div>
+<div id="tip"></div>
+<script nonce="__NONCE__">
+"use strict";
+const TOKEN = document.querySelector('meta[name="cc-token"]').content;
+const $ = (id) => document.getElementById(id);
+const COLORS = { claude: "#f0b45a", rule: "#6aa6ff", skill: "#5fd1c0", agent: "#b48cff", command: "#6fd08c", doc: "#8896ad" };
+function fill(ul, rows) {
+  ul.replaceChildren();
+  if (!rows.length) { const li = document.createElement("li"); li.textContent = "—"; ul.append(li); return; }
+  for (const [a, b] of rows) {
+    const li = document.createElement("li");
+    const x = document.createElement("span"); x.textContent = a;
+    const y = document.createElement("span"); y.textContent = b;
+    li.append(x, y); ul.append(li);
+  }
+}
+function layout(nodes, edges, W, H) {
+  const n = nodes.length;
+  nodes.forEach((nd, i) => { const a = (i / Math.max(n, 1)) * 6.283; nd.x = W / 2 + Math.cos(a) * W * 0.3; nd.y = H / 2 + Math.sin(a) * H * 0.3; nd.vx = 0; nd.vy = 0; });
+  const k = Math.sqrt((W * H) / Math.max(n, 1)) * 0.9;
+  for (let it = 0; it < 220; it++) {
+    const cool = 1 - it / 220;
+    for (let i = 0; i < n; i++) for (let j = i + 1; j < n; j++) {
+      let dx = nodes[i].x - nodes[j].x, dy = nodes[i].y - nodes[j].y;
+      let d2 = dx * dx + dy * dy + 0.01, d = Math.sqrt(d2), f = (k * k) / d2;
+      nodes[i].vx += (dx / d) * f; nodes[i].vy += (dy / d) * f; nodes[j].vx -= (dx / d) * f; nodes[j].vy -= (dy / d) * f;
+    }
+    for (const [a, b] of edges) {
+      const A = nodes[a], B = nodes[b]; let dx = B.x - A.x, dy = B.y - A.y, d = Math.sqrt(dx * dx + dy * dy) + 0.01, f = (d * d) / k / d;
+      A.vx += dx * f / d * d * 0.006; A.vy += dy * f / d * d * 0.006; B.vx -= dx * f / d * d * 0.006; B.vy -= dy * f / d * d * 0.006;
+    }
+    for (const nd of nodes) {
+      nd.vx += (W / 2 - nd.x) * 0.004; nd.vy += (H / 2 - nd.y) * 0.004;
+      const sp = Math.sqrt(nd.vx * nd.vx + nd.vy * nd.vy) + 0.01, cap = 12 * cool + 0.5;
+      nd.x += (nd.vx / sp) * Math.min(sp, cap); nd.y += (nd.vy / sp) * Math.min(sp, cap); nd.vx = 0; nd.vy = 0;
+      nd.x = Math.max(20, Math.min(W - 20, nd.x)); nd.y = Math.max(20, Math.min(H - 20, nd.y));
+    }
+  }
+}
+function draw(cv, nodes, edges, hover) {
+  const ctx = cv.getContext("2d"); ctx.clearRect(0, 0, cv.width, cv.height);
+  ctx.lineWidth = 1;
+  for (const [a, b] of edges) {
+    const on = hover != null && (a === hover || b === hover);
+    ctx.strokeStyle = on ? "rgba(95,209,192,.9)" : "rgba(130,160,200,.22)";
+    ctx.beginPath(); ctx.moveTo(nodes[a].x, nodes[a].y); ctx.lineTo(nodes[b].x, nodes[b].y); ctx.stroke();
+  }
+  nodes.forEach((nd, i) => {
+    const r = 3 + Math.min(nd.degree, 12) * 0.9;
+    ctx.fillStyle = COLORS[nd.kind] || COLORS.doc; ctx.globalAlpha = nd.degree === 0 ? 0.55 : 1;
+    ctx.beginPath(); ctx.arc(nd.x, nd.y, r, 0, 6.283); ctx.fill(); ctx.globalAlpha = 1;
+    if (i === hover) { ctx.strokeStyle = "#fff"; ctx.stroke(); }
+    if (nd.degree >= 4 || i === hover) { ctx.fillStyle = "#cfd8e6"; ctx.font = "11px system-ui"; ctx.fillText(nd.label, nd.x + r + 3, nd.y + 4); }
+  });
+}
+async function main() {
+  let d;
+  try {
+    const res = await fetch("/api/brain", { headers: { "X-Token": TOKEN } });
+    if (!res.ok) throw new Error("HTTP " + res.status);
+    d = await res.json();
+  } catch (e) { $("err").textContent = e.message; return; }
+  const m = d.metrics;
+  $("m-notes").textContent = m.notes; $("m-links").textContent = m.links + " links";
+  $("m-orph").textContent = m.orphans; $("m-mat").textContent = m.maturity + "%";
+  $("m-avg").textContent = m.avg_links + " links per note (target 3)";
+  $("m-vel").textContent = (m.velocity > 0 ? "+" : "") + m.velocity + "%";
+  $("m-rec").textContent = m.recent_7d + " note(s) changed in 7 days";
+  $("stamp").textContent = new Date().toLocaleString();
+  fill($("clusters"), Object.entries(d.clusters).sort((a, b) => b[1] - a[1]));
+  fill($("hubs"), d.hubs.map((h) => [h.label, h.degree]));
+  fill($("missing"), d.missing.map((x) => [x.name, x.count + "x"]));
+  fill($("orphans"), d.orphan_list.map((o) => [o, ""]));
+  const act = $("actions"); act.replaceChildren();
+  for (const a of d.actions.length ? d.actions : ["Nothing to fix. Keep linking."]) {
+    const li = document.createElement("li"); const tag = document.createElement("b"); tag.textContent = "NEXT";
+    const t = document.createElement("span"); t.textContent = a; li.append(tag, t); act.append(li);
+  }
+  const lg = $("legend"); lg.replaceChildren();
+  for (const [kind, color] of Object.entries(COLORS)) {
+    const s = document.createElement("span"); const dot = document.createElement("i"); dot.className = "dot"; dot.style.background = color;
+    s.append(dot, document.createTextNode(kind)); lg.append(s);
+  }
+  const cv = $("cv"), nodes = d.nodes, edges = d.edges;
+  layout(nodes, edges, cv.width, cv.height); draw(cv, nodes, edges, null);
+  const tip = $("tip"); let hover = null;
+  cv.addEventListener("mousemove", (e) => {
+    const r = cv.getBoundingClientRect(), sx = cv.width / r.width, sy = cv.height / r.height;
+    const x = (e.clientX - r.left) * sx, y = (e.clientY - r.top) * sy; let best = null, bd = 14 * 14;
+    nodes.forEach((nd, i) => { const dd = (nd.x - x) ** 2 + (nd.y - y) ** 2; if (dd < bd) { bd = dd; best = i; } });
+    if (best !== hover) { hover = best; draw(cv, nodes, edges, hover); }
+    if (best == null) { tip.style.display = "none"; return; }
+    tip.textContent = nodes[best].id + " · " + nodes[best].degree + " links";
+    tip.style.left = e.clientX + 12 + "px"; tip.style.top = e.clientY + 12 + "px"; tip.style.display = "block";
+  });
+  cv.addEventListener("mouseleave", () => { hover = null; tip.style.display = "none"; draw(cv, nodes, edges, null); });
+}
+main();
+</script>
+</body>
+</html>
