@@ -1,0 +1,153 @@
+<!DOCTYPE html>
+<html lang="en" dir="auto">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Command Center · مركز القيادة</title>
+<meta name="cc-token" content="__TOKEN__">
+<style nonce="__NONCE__">
+:root{--bg:#12151c;--panel:#1a1f2a;--panel2:#212836;--line:#2c3547;--text:#e6ebf2;--mute:#94a0b5;--teal:#5fd1c0;--amber:#f0b45a;--red:#ef7a7a;--green:#6fd08c}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font:15px/1.5 system-ui,"Segoe UI",Tahoma,sans-serif}
+header{padding:18px 24px;border-bottom:1px solid var(--line);display:flex;gap:12px;align-items:baseline;flex-wrap:wrap}
+header h1{margin:0;font-size:20px;color:var(--teal)}
+header span{color:var(--mute);font-size:13px}
+main{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,420px),1fr));gap:18px;padding:18px 24px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:16px;min-width:0}
+.card h2{margin:0 0 12px;font-size:16px}
+.card h2 small{color:var(--mute);font-weight:400;margin-inline-start:6px}
+.row{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+.pill{border-radius:999px;padding:3px 12px;font-size:13px;border:1px solid var(--line);background:var(--panel2)}
+.pill.ok{color:var(--green)}.pill.bad{color:var(--red)}
+button{background:var(--teal);color:#0b1a17;border:0;border-radius:8px;padding:7px 14px;font:inherit;font-weight:600;cursor:pointer}
+button:disabled{opacity:.5;cursor:default}
+button.ghost{background:transparent;color:var(--teal);border:1px solid var(--teal)}
+ul{list-style:none;margin:12px 0 0;padding:0;max-height:300px;overflow:auto}
+li{padding:5px 8px;border-bottom:1px solid var(--line);display:flex;gap:8px;justify-content:space-between}
+li .st{font-size:12px}li.present .st{color:var(--green)}li.missing .st{color:var(--red)}
+.skill{background:var(--panel2);border:1px solid var(--line);border-radius:10px;padding:12px;margin-bottom:12px}
+.skill b{color:var(--teal)}
+.skill p{margin:2px 0 8px;color:var(--mute);font-size:13px}
+select,textarea{background:var(--bg);color:var(--text);border:1px solid var(--line);border-radius:8px;padding:6px 8px;font:inherit}
+textarea{width:100%;margin:8px 0;resize:vertical;min-height:54px}
+label.warn{color:var(--amber);font-size:13px;display:flex;gap:6px;align-items:center;margin:4px 0}
+pre{background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:10px;margin:8px 0 0;white-space:pre-wrap;word-break:break-word;max-height:360px;overflow:auto;font-size:13px}
+.msg{color:var(--mute);font-size:13px;margin-top:6px}.msg.err{color:var(--red)}
+</style>
+</head>
+<body>
+<header><h1>Command Center · مركز القيادة</h1><span>127.0.0.1 only · local</span></header>
+<main>
+  <section class="card" id="status-card">
+    <h2>System Status <small>حالة النظام</small></h2>
+    <div class="row">
+      <span class="pill ok" id="n-present">Present 0</span>
+      <span class="pill bad" id="n-missing">Missing 0</span>
+      <button class="ghost" id="rerun">Re-run check · إعادة الفحص</button>
+    </div>
+    <div class="msg" id="status-msg"></div>
+    <ul id="status-list"></ul>
+  </section>
+  <section class="card" id="skills-card">
+    <h2>Skills Deck <small>مهارات</small></h2>
+    <div class="msg" id="skills-msg"></div>
+    <div id="skills"></div>
+  </section>
+</main>
+<script nonce="__NONCE__">
+"use strict";
+const TOKEN = document.querySelector('meta[name="cc-token"]').content;
+const $ = (id) => document.getElementById(id);
+function el(tag, props, ...kids) {
+  const n = document.createElement(tag);
+  for (const [k, v] of Object.entries(props || {})) {
+    if (k === "class") n.className = v; else if (k === "text") n.textContent = v; else n[k] = v;
+  }
+  for (const kid of kids) n.append(kid);
+  return n;
+}
+async function api(path, opts = {}) {
+  const res = await fetch(path, { ...opts, headers: { "X-Token": TOKEN, "Content-Type": "application/json" } });
+  let body = {};
+  try { body = await res.json(); } catch (_) {}
+  if (!res.ok) throw new Error(body.detail || body.error || ("HTTP " + res.status));
+  return body;
+}
+
+async function loadStatus() {
+  const msg = $("status-msg"); msg.className = "msg"; msg.textContent = "";
+  try {
+    const s = await api("/api/status");
+    $("n-present").textContent = "Present " + s.present;
+    $("n-missing").textContent = "Missing " + s.missing;
+    const list = $("status-list"); list.replaceChildren();
+    if (!s.available) { msg.textContent = "MASTERMIND_STATUS.md not found · الملف غير موجود"; return; }
+    for (const it of s.items) {
+      list.append(el("li", { class: it.state }, el("span", { text: it.name }), el("span", { class: "st", text: it.state })));
+    }
+    msg.textContent = "Updated " + s.updated;
+  } catch (e) { msg.className = "msg err"; msg.textContent = e.message; }
+}
+
+$("rerun").addEventListener("click", async () => {
+  const btn = $("rerun"); btn.disabled = true;
+  const msg = $("status-msg"); msg.className = "msg"; msg.textContent = "Running…";
+  try { await api("/api/status/rerun", { method: "POST" }); await loadStatus(); }
+  catch (e) { msg.className = "msg err"; msg.textContent = e.message; }
+  finally { btn.disabled = false; }
+});
+
+function skillCard(skill) {
+  const model = el("select", {}, ...["sonnet", "opus", "haiku"].map((m) => el("option", { value: m, text: m })));
+  const effort = el("select", {}, ...["low", "medium", "high"].map((m) => el("option", { value: m, text: m })));
+  effort.value = "medium";
+  const task = el("textarea", { placeholder: "Task · المهمة (max 2000)", maxLength: 2000 });
+  const write = el("input", { type: "checkbox" });
+  const writeLbl = el("label", { class: "warn" }, write, document.createTextNode("Allow Edit/Bash (not read-only) · السماح بالتعديل"));
+  const run = el("button", { text: "Run · تشغيل" });
+  const status = el("div", { class: "msg" });
+  const out = el("pre", { hidden: true });
+
+  run.addEventListener("click", async () => {
+    let confirmWrite = false;
+    if (write.checked) {
+      confirmWrite = window.confirm("Run '" + skill.name + "' with Edit and Bash enabled? It may change files.");
+      if (!confirmWrite) return;
+    }
+    run.disabled = true; out.hidden = true; status.className = "msg"; status.textContent = "Starting…";
+    try {
+      const { job_id } = await api("/api/skills/run", { method: "POST", body: JSON.stringify({
+        skill: skill.name, model: model.value, effort: effort.value, task: task.value,
+        allow_write: write.checked, confirm_write: confirmWrite }) });
+      for (;;) {
+        await new Promise((r) => setTimeout(r, 1500));
+        const job = await api("/api/jobs/" + job_id);
+        status.textContent = job.status;
+        if (job.status !== "running") {
+          out.textContent = job.output; out.hidden = false;
+          if (job.status !== "done") status.className = "msg err";
+          break;
+        }
+      }
+    } catch (e) { status.className = "msg err"; status.textContent = e.message; }
+    finally { run.disabled = false; }
+  });
+
+  return el("div", { class: "skill" },
+    el("b", { text: skill.name }), el("p", { text: skill.description || "—" }),
+    el("div", { class: "row" }, model, effort, run), task, writeLbl, status, out);
+}
+
+async function loadSkills() {
+  const msg = $("skills-msg"); const box = $("skills"); box.replaceChildren();
+  try {
+    const { skills } = await api("/api/skills");
+    if (!skills.length) msg.textContent = "No skills found · لا توجد مهارات";
+    for (const s of skills) box.append(skillCard(s));
+  } catch (e) { msg.className = "msg err"; msg.textContent = e.message; }
+}
+
+loadStatus(); loadSkills();
+</script>
+</body>
+</html>

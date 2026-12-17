@@ -1,0 +1,16 @@
+# Command Center (MVP)
+
+Local dashboard: **System Status** + **Skills Deck** (runs `claude -p` headless). Bound to 127.0.0.1 only.
+
+```bash
+pip install fastapi uvicorn           # once
+python server.py                       # http://127.0.0.1:5500  (CC_PORT=5501 to test)
+```
+
+Stop with Ctrl+C. Install it at `C:\Users\h3300\.claude\command-center\`; it expects, one level up:
+`skills\*\SKILL.md`, `MASTERMIND_STATUS.md` (read-only) and `Mastermind.ps1` (for "Re-run check").
+
+Env: `CC_HOME` (parent folder), `CC_PORT`, `CC_CLAUDE` (path to claude), `CC_POWERSHELL`, `CC_JOB_TIMEOUT` (300 s), `CC_MAX_OUTPUT` (200 KB).
+Skill runs are read-only (`Read Grep`) unless you tick *Allow Edit/Bash* and confirm. Output goes to `runs\<id>.md`, audit line to `runs\audit.log`.
+Effort is passed to Claude as a hint inside the prompt (not a CLI flag).
+Tests: `pip install pytest httpx && pytest tests`
