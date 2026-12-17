@@ -487,3 +487,16 @@ def test_brain_page_served(cc):
     assert r.status_code == 200 and server.TOKEN in r.text and "__NONCE__" not in r.text
     assert "script-src 'nonce-" in r.headers["content-security-policy"]
     assert "/brain" in client.get("/").text
+
+
+def test_cli_printing_press_example_skill(cc):
+    import shutil
+    _, client, home = cc
+    shutil.copytree(ROOT / "examples" / "skills" / "cli-printing-press", home / "skills" / "cli-printing-press")
+    sk = {s["name"]: s for s in client.get("/api/skills").json()["skills"]}
+    assert "Plans a custom CLI/MCP wrapper" in sk["cli-printing-press"]["description"]
+    ro = wait_job(client, run(client, skill="cli-printing-press").json()["job_id"])["output"]
+    assert "'Read', 'Grep', 'Glob'" in ro and "'Edit'" not in ro and "'Bash'" not in ro
+    rw = wait_job(client, run(client, skill="cli-printing-press", allow_write=True, confirm_write=True).json()["job_id"])["output"]
+    assert "'Edit'" in rw and "'Bash'" in rw
+    assert run(client, skill="cli-printing-press", allow_write=True).status_code == 400

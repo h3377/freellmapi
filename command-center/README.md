@@ -60,3 +60,6 @@ Cockpit view of your `.claude` folder: a link graph plus panels for notes/links,
 - Files read (read-only, no symlinks, max 500): root `*.md` (incl. `CLAUDE.md`), `rules\**`, `skills\*\SKILL.md`, `agents\**`, `commands\**`. `command-center\` itself is excluded.
 - Links found: `[[wikilinks]]` (case/space/hyphen-insensitive), `[text](file.md)`, `skills/<name>`-style path references, and mentions of skill/agent names (5+ characters). `[[x]]` with no matching note counts as a missing note.
 - Hover a node to see its path and highlight its links. Colours: claude, rule, skill, agent, command, doc.
+
+## cli-printing-press skill (plan-only by default)
+`examples\skills\cli-printing-press\` wraps the third-party generator [mvanhorn/cli-printing-press](https://github.com/mvanhorn/cli-printing-press) (Go tool that builds a CLI and MCP server from an API spec). Normal runs only read (Read/Grep/Glob) and write a plan with a safety checklist. Installing or generating needs *Allow changes* + confirm (grants Edit and Bash). It is not vetted by this project: review the repo and the generated code before running either. Replit does not need it, because the connector covers Replit.

@@ -1,0 +1,5 @@
+{
+  "read_tools": ["Read", "Grep", "Glob"],
+  "write_tools": [],
+  "edit_bash": true
+}
