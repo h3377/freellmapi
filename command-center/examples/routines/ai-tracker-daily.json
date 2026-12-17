@@ -1,0 +1,10 @@
+{
+  "name": "ai-tracker-daily",
+  "skill": "ai-tracker",
+  "fetch": "fetch.py",
+  "model": "sonnet",
+  "effort": "medium",
+  "task": "Review the new videos in the digest using the skill's lens and output format.",
+  "schedule": "Daily 08:00",
+  "enabled": true
+}

@@ -1,0 +1,8 @@
+{
+  "feeds": [
+    {"name": "Example channel (replace)", "url": "https://www.youtube.com/feeds/videos.xml?channel_id=REPLACE_WITH_CHANNEL_ID"}
+  ],
+  "lookback_days": 3,
+  "max_items": 5,
+  "max_transcript_chars": 30000
+}

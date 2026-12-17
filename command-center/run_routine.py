@@ -36,10 +36,9 @@ def main(argv: list[str]) -> int:
         print("another job is running", file=sys.stderr)
         return 3
     try:
-        prompt = server._build_prompt(match["skill"], match["effort"], match["task"])
-        status, _code, text = server.execute_claude(
-            uuid.uuid4().hex, match["skill"], match["model"], match["effort"],
-            prompt, server.READ_ONLY_TOOLS, routine=match["name"])
+        status, _code, text = server.run_job(
+            uuid.uuid4().hex, match["skill"], match["model"], match["effort"], match["task"],
+            server.READ_ONLY_TOOLS, routine=match["name"], fetch=match.get("fetch"))
     finally:
         server.release_run_lock()
     sys.stdout.buffer.write(text.encode("utf-8", errors="replace") + b"\n")
