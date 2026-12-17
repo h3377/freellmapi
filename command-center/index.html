@@ -130,8 +130,26 @@ function skillCard(skill) {
   if (skill.edit_bash) grants.push("Edit", "Bash");
   const writeLbl = el("label", { class: "warn" }, write, document.createTextNode("Allow changes (not read-only): " + grants.join(", ") + " · السماح بالتعديل"));
   const run = el("button", { text: "Run · تشغيل" });
+  const stop = el("button", { class: "ghost", text: "Stop · إيقاف", hidden: true });
+  const save = el("button", { class: "ghost", text: "Save as routine · حفظ كروتين" });
   const status = el("div", { class: "msg" });
   const out = el("pre", { hidden: true });
+
+  save.addEventListener("click", async () => {
+    const name = window.prompt("Routine name (letters, digits, space, - _ .)", skill.name + "-routine");
+    if (!name) return;
+    const body = { name: name.trim(), skill: skill.name, model: model.value, effort: effort.value, task: task.value, schedule: "" };
+    status.className = "msg";
+    try {
+      let res;
+      try { res = await api("/api/routines/save", { method: "POST", body: JSON.stringify(body) }); }
+      catch (e) {
+        if (!/already exists/.test(e.message) || !window.confirm("A routine file with that name exists. Overwrite it?")) throw e;
+        res = await api("/api/routines/save", { method: "POST", body: JSON.stringify({ ...body, overwrite: true }) });
+      }
+      status.textContent = "Saved routines/" + res.saved + " (read-only runs)"; loadRoutines();
+    } catch (e) { status.className = "msg err"; status.textContent = e.message; }
+  });
 
   run.addEventListener("click", async () => {
     let confirmWrite = false;
@@ -144,6 +162,7 @@ function skillCard(skill) {
       const { job_id } = await api("/api/skills/run", { method: "POST", body: JSON.stringify({
         skill: skill.name, model: model.value, effort: effort.value, task: task.value,
         allow_write: write.checked, confirm_write: confirmWrite }) });
+      stop.hidden = false; stop.onclick = () => api("/api/jobs/" + job_id + "/stop", { method: "POST" }).catch((e) => { status.className = "msg err"; status.textContent = e.message; });
       for (;;) {
         await new Promise((r) => setTimeout(r, 1500));
         const job = await api("/api/jobs/" + job_id);
@@ -155,12 +174,12 @@ function skillCard(skill) {
         }
       }
     } catch (e) { status.className = "msg err"; status.textContent = e.message; }
-    finally { run.disabled = false; }
+    finally { run.disabled = false; stop.hidden = true; }
   });
 
   return el("div", { class: "skill" },
     el("b", { text: skill.name }), el("p", { text: skill.description || "—" }),
-    el("div", { class: "row" }, model, effort, run), task, writeLbl, status, out);
+    el("div", { class: "row" }, model, effort, run, stop, save), task, writeLbl, status, out);
 }
 
 async function loadSkills() {
@@ -183,12 +202,14 @@ function routineCard(r) {
   }
   const meta = el("div", { class: "meta", text: [r.skill, r.model, r.effort, r.schedule].filter(Boolean).join(" · ") });
   const run = el("button", { text: "Run now · تشغيل الآن", disabled: !r.enabled });
+  const stop = el("button", { class: "ghost", text: "Stop · إيقاف", hidden: true });
   const status = el("div", { class: "msg" });
   const out = el("pre", { hidden: true });
   run.addEventListener("click", async () => {
     run.disabled = true; out.hidden = true; status.className = "msg"; status.textContent = "Starting…";
     try {
       const { job_id } = await api("/api/routines/run", { method: "POST", body: JSON.stringify({ name: r.name }) });
+      stop.hidden = false; stop.onclick = () => api("/api/jobs/" + job_id + "/stop", { method: "POST" }).catch((e) => { status.className = "msg err"; status.textContent = e.message; });
       for (;;) {
         await new Promise((x) => setTimeout(x, 1500));
         const job = await api("/api/jobs/" + job_id);
@@ -200,9 +221,9 @@ function routineCard(r) {
         }
       }
     } catch (e) { status.className = "msg err"; status.textContent = e.message; }
-    finally { run.disabled = !r.enabled; }
+    finally { run.disabled = !r.enabled; stop.hidden = true; }
   });
-  return el("div", { class: "routine" }, head, meta, run, status, out);
+  return el("div", { class: "routine" }, head, meta, el("div", { class: "row" }, run, stop), status, out);
 }
 
 async function loadRoutines() {

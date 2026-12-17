@@ -237,7 +237,8 @@ def last_run_for(name: str) -> dict[str, Any] | None:
         if len(parts) >= 5 and parts[4] == f"routine={name}":
             found = {"time": parts[0], "exit_code": parts[3].removeprefix("exit=")}
     if found:
-        found["status"] = "done" if found["exit_code"] == "0" else "failed"
+        found["status"] = ("done" if found["exit_code"] == "0"
+                           else "stopped" if found["exit_code"] == "stopped" else "failed")
     return found
 
 
@@ -313,6 +314,30 @@ def scan_routines() -> list[dict[str, Any]]:
 # --------------------------------------------------------------------------- jobs
 RUN_LOCK = RUNS_DIR / ".run.lock"
 
+_proc_lock = threading.Lock()
+_procs: dict[str, subprocess.Popen] = {}
+_stopped: set[str] = set()
+
+
+def _register(job_id: str, proc: subprocess.Popen) -> None:
+    with _proc_lock:
+        _procs[job_id] = proc
+        if job_id in _stopped:  # stop was requested before the process existed
+            proc.kill()
+
+
+def _unregister(job_id: str) -> None:
+    with _proc_lock:
+        _procs.pop(job_id, None)
+
+
+def request_stop(job_id: str) -> None:
+    with _proc_lock:
+        _stopped.add(job_id)
+        proc = _procs.get(job_id)
+        if proc is not None:
+            proc.kill()
+
 
 def acquire_run_lock() -> bool:
     """Cross-process one-job-at-a-time lock (web page and run_routine.py share it)."""
@@ -358,6 +383,7 @@ def execute_claude(job_id: str, skill: str, model: str, effort: str, prompt: str
             argv, shell=False, cwd=str(CC_HOME),
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
         )
+        _register(job_id, proc)
         timer = threading.Timer(JOB_TIMEOUT_S, lambda: (_flag(), proc.kill()))
         flags = {"timeout": False}
 
@@ -381,9 +407,13 @@ def execute_claude(job_id: str, skill: str, model: str, effort: str, prompt: str
             proc.wait()
         finally:
             timer.cancel()
+            _unregister(job_id)
         timed_out = flags["timeout"]
         exit_code = proc.returncode
-        status = "timeout" if timed_out else ("done" if exit_code == 0 else "failed")
+        if job_id in _stopped:
+            status, exit_code = "stopped", "stopped"
+        else:
+            status = "timeout" if timed_out else ("done" if exit_code == 0 else "failed")
     except FileNotFoundError:
         out = b"claude CLI not found on PATH (set CC_CLAUDE to its full path)."
     except Exception as exc:  # noqa: BLE001 - surfaced to the UI as text only
@@ -391,7 +421,9 @@ def execute_claude(job_id: str, skill: str, model: str, effort: str, prompt: str
     text = out.decode("utf-8", errors="replace")
     if truncated:
         text += "\n\n[output truncated at %d KB]" % (MAX_OUTPUT_BYTES // 1024)
-    if timed_out:
+    if status == "stopped":
+        text += "\n\n[stopped by user]"
+    elif timed_out:
         text += "\n\n[stopped: timeout after %d s]" % JOB_TIMEOUT_S
     _save_run(job_id, skill, model, status, exit_code, routine, text)
     return status, exit_code, text
@@ -421,20 +453,29 @@ def run_fetch(job_id: str, skill: str, fetch: str) -> tuple[str, str]:
     if script is None:
         return "error", "fetch script not found"
     try:
-        proc = subprocess.run(
+        proc = subprocess.Popen(
             [sys.executable, str(script)], shell=False, cwd=str(script.parent),
-            stdin=subprocess.DEVNULL, capture_output=True, timeout=FETCH_TIMEOUT_S,
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         )
-    except subprocess.TimeoutExpired:
-        return "error", f"fetch script timed out after {FETCH_TIMEOUT_S} s"
     except OSError as exc:
         return "error", f"fetch script could not start: {type(exc).__name__}"
+    _register(job_id, proc)
+    try:
+        out_bytes, err_bytes = proc.communicate(timeout=FETCH_TIMEOUT_S)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.communicate()
+        return "error", f"fetch script timed out after {FETCH_TIMEOUT_S} s"
+    finally:
+        _unregister(job_id)
+    if job_id in _stopped:
+        return "stopped", "Stopped by user during the fetch step; Claude was not called."
     if proc.returncode == FETCH_NO_NEW_EXIT:
         return "skip", "No new items since the last run; Claude was not called (no tokens used)."
     if proc.returncode != 0:
-        tail = proc.stderr.decode("utf-8", errors="replace").strip()[-300:]
+        tail = err_bytes.decode("utf-8", errors="replace").strip()[-300:]
         return "error", f"fetch script failed (exit {proc.returncode}): {tail}"
-    data = proc.stdout[:FETCH_MAX_BYTES]
+    data = out_bytes[:FETCH_MAX_BYTES]
     inputs = RUNS_DIR / "inputs"
     inputs.mkdir(parents=True, exist_ok=True)
     path = inputs / f"{job_id}.md"
@@ -454,6 +495,9 @@ def run_job(job_id: str, skill: str, model: str, effort: str, task: str, tools: 
         if outcome == "skip":
             _save_run(job_id, skill, model, "done", 0, routine, payload)
             return "done", 0, payload
+        if outcome == "stopped":
+            _save_run(job_id, skill, model, "stopped", "stopped", routine, payload)
+            return "stopped", "stopped", payload
         if outcome == "error":
             _save_run(job_id, skill, model, "error", "fetch", routine, payload)
             return "error", "fetch", payload
@@ -473,6 +517,8 @@ def _run_claude(job_id: str, skill: str, model: str, effort: str, task: str, too
         status, exit_code, text = "error", "n/a", f"runner error: {type(exc).__name__}"
     finally:
         release_run_lock()
+        with _proc_lock:
+            _stopped.discard(job_id)
     with _jobs_lock:
         _jobs[job_id].update(status=status, exit_code=exit_code, output=text, finished=time.time())
         _running_job = None
@@ -795,6 +841,64 @@ async def api_artifact(artifact_id: str) -> dict[str, Any]:
         raise HTTPException(404, "unknown artifact")
     meta, body = _split_front_matter(_read_capped(path, MAX_ARTIFACT_READ))
     return {"id": artifact_id, "meta": meta, "body": body}
+
+
+@app.post("/api/jobs/{job_id}/stop")
+async def api_job_stop(job_id: str) -> dict[str, Any]:
+    if not JOB_ID_RE.match(job_id):
+        raise HTTPException(400, "bad job id")
+    with _jobs_lock:
+        job = _jobs.get(job_id)
+        if job is None:
+            raise HTTPException(404, "unknown job")
+        if job["status"] != "running":
+            raise HTTPException(409, "job is not running")
+    request_stop(job_id)
+    return {"ok": True}
+
+
+class SaveRoutineRequest(BaseModel):
+    name: str = Field(max_length=64)
+    skill: str = Field(max_length=120)
+    model: str
+    effort: str
+    task: str = Field(default="", max_length=MAX_TASK_CHARS)
+    schedule: str = Field(default="", max_length=80)
+    overwrite: bool = False
+
+
+@app.post("/api/routines/save")
+async def api_routines_save(req: SaveRoutineRequest) -> dict[str, Any]:
+    import json
+
+    if not ROUTINE_NAME_RE.match(req.name):
+        raise HTTPException(400, "bad routine name")
+    if req.skill not in {s["name"] for s in scan_skills()}:
+        raise HTTPException(400, "unknown skill")
+    if req.model not in MODELS:
+        raise HTTPException(400, "bad model")
+    if req.effort not in EFFORTS:
+        raise HTTPException(400, "bad effort")
+    if "\x00" in req.task:
+        raise HTTPException(400, "bad task")
+    slug = re.sub(r"[^A-Za-z0-9_-]+", "-", req.name).strip("-").lower()
+    if not slug:
+        raise HTTPException(400, "bad routine name")
+    ROUTINES_DIR.mkdir(parents=True, exist_ok=True)
+    target = ROUTINES_DIR / f"{slug}.json"
+    if target.is_symlink():
+        raise HTTPException(400, "bad routine name")
+    clash = [r for r in scan_routines() if r["name"] == req.name and r["file"] != target.name]
+    if clash:
+        raise HTTPException(409, "a routine with this name already exists in another file")
+    if target.exists() and not req.overwrite:
+        raise HTTPException(409, "routine file already exists")
+    data = {"name": req.name, "skill": req.skill, "model": req.model, "effort": req.effort,
+            "task": req.task, "schedule": req.schedule, "enabled": True}
+    tmp = target.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8", newline="\n")
+    os.replace(tmp, target)
+    return {"saved": target.name}
 
 
 @app.get("/api/jobs/{job_id}")

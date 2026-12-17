@@ -500,3 +500,88 @@ def test_cli_printing_press_example_skill(cc):
     rw = wait_job(client, run(client, skill="cli-printing-press", allow_write=True, confirm_write=True).json()["job_id"])["output"]
     assert "'Edit'" in rw and "'Bash'" in rw
     assert run(client, skill="cli-printing-press", allow_write=True).status_code == 400
+
+
+def _wait_status(client, job_id, want, seconds=8):
+    end = time.time() + seconds
+    while time.time() < end:
+        job = client.get(f"/api/jobs/{job_id}").json()
+        if job["status"] == want:
+            return job
+        time.sleep(0.1)
+    raise AssertionError(f"job never reached {want}: {client.get(f'/api/jobs/{job_id}').json()['status']}")
+
+
+def test_stop_running_job(cc):
+    server, client, _ = cc
+    job_id = run(client, task="SLEEP").json()["job_id"]
+    time.sleep(0.5)  # let the stub start
+    t0 = time.time()
+    assert client.post(f"/api/jobs/{job_id}/stop").json() == {"ok": True}
+    job = _wait_status(client, job_id, "stopped")
+    assert time.time() - t0 < 5 and "stopped by user" in job["output"]
+    assert "exit=stopped" in server.AUDIT_LOG.read_text()
+    assert not server.RUN_LOCK.exists()
+    assert run(client).status_code == 200  # lock released, a new job can start
+    assert client.post(f"/api/jobs/{job_id}/stop").status_code == 409  # already finished
+
+
+def test_stop_immediately_after_start(cc):
+    _, client, _ = cc
+    job_id = run(client, task="SLEEP").json()["job_id"]
+    client.post(f"/api/jobs/{job_id}/stop")  # may land before the process exists
+    assert _wait_status(client, job_id, "stopped")["status"] == "stopped"
+
+
+def test_stop_during_fetch_step(cc):
+    server, client, home = cc
+    (home / "skills" / "secret-checker" / "scripts" / "fetch_slow.py").write_text("import time; time.sleep(30)\n", encoding="utf-8")
+    (home / "routines" / "slowfetch.json").write_text(json.dumps({
+        "name": "slowfetch", "skill": "secret-checker", "model": "haiku", "effort": "low", "task": "t",
+        "schedule": "", "enabled": True, "fetch": "fetch_slow.py"}), encoding="utf-8")
+    job_id = client.post("/api/routines/run", json={"name": "slowfetch"}).json()["job_id"]
+    time.sleep(0.5)
+    client.post(f"/api/jobs/{job_id}/stop")
+    job = _wait_status(client, job_id, "stopped")
+    assert "Claude was not called" in job["output"] and "ARGV" not in job["output"]
+    last = next(x for x in client.get("/api/routines").json()["routines"] if x["name"] == "slowfetch")["last_run"]
+    assert last["status"] == "stopped"
+
+
+def test_stop_validation_and_guards(cc):
+    _, client, _ = cc
+    assert client.post("/api/jobs/" + "0" * 32 + "/stop").status_code == 404
+    assert client.post("/api/jobs/not-an-id/stop").status_code == 400
+    assert client.post("/api/jobs/" + "0" * 32 + "/stop", headers={"X-Token": "bad"}).status_code == 401
+
+
+def test_save_routine(cc):
+    server, client, home = cc
+    body = {"name": "My Nightly.v2", "skill": "secret-checker", "model": "haiku", "effort": "low",
+            "task": "scan it", "schedule": "Daily 02:00"}
+    r = client.post("/api/routines/save", json={**body, "fetch": "fetch_ok.py", "enabled": False, "allow_write": True})
+    assert r.status_code == 200 and r.json() == {"saved": "my-nightly-v2.json"}
+    saved = json.loads((home / "routines" / "my-nightly-v2.json").read_text(encoding="utf-8"))
+    assert saved == {**body, "enabled": True}  # extra fields ignored: no fetch, no write grant
+    listed = next(x for x in client.get("/api/routines").json()["routines"] if x["file"] == "my-nightly-v2.json")
+    assert listed["error"] is None and listed["schedule"] == "Daily 02:00"
+    out = wait_job(client, client.post("/api/routines/run", json={"name": "My Nightly.v2"}).json()["job_id"])["output"]
+    assert "scan it" in out and "'Edit'" not in out
+    assert client.post("/api/routines/save", json=body).status_code == 409           # exists
+    assert client.post("/api/routines/save", json={**body, "task": "new", "overwrite": True}).status_code == 200
+    assert json.loads((home / "routines" / "my-nightly-v2.json").read_text())["task"] == "new"
+    assert not list((home / "routines").glob("*.tmp"))
+
+
+def test_save_routine_rejections(cc):
+    _, client, home = cc
+    ok = {"name": "x1", "skill": "secret-checker", "model": "haiku", "effort": "low", "task": "t"}
+    save = lambda **o: client.post("/api/routines/save", json={**ok, **o}).status_code
+    assert save(name="../evil") == 400 and save(name="a/b") == 400
+    assert save(name="---") == 400 and save(name=".hidden") == 400
+    assert save(skill="nope") == 400 and save(model="gpt") == 400 and save(effort="max") == 400
+    assert save(task="x" * 2001) == 422 and save(name="n" * 65) == 422
+    assert save(name="daily") == 409  # same name as an existing routine file
+    assert client.post("/api/routines/save", json=ok, headers={"X-Token": "bad"}).status_code == 401
+    assert client.post("/api/routines/save", json=ok, headers={"Host": "evil"}).status_code == 403
+    assert not (home / "routines" / "evil.json").exists() and not (home.parent / "evil.json").exists()

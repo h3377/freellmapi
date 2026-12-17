@@ -63,3 +63,7 @@ Cockpit view of your `.claude` folder: a link graph plus panels for notes/links,
 
 ## cli-printing-press skill (plan-only by default)
 `examples\skills\cli-printing-press\` wraps the third-party generator [mvanhorn/cli-printing-press](https://github.com/mvanhorn/cli-printing-press) (Go tool that builds a CLI and MCP server from an API spec). Normal runs only read (Read/Grep/Glob) and write a plan with a safety checklist. Installing or generating needs *Allow changes* + confirm (grants Edit and Bash). It is not vetted by this project: review the repo and the generated code before running either. Replit does not need it, because the connector covers Replit.
+
+## Stop and Save as routine
+- **Stop:** while a skill or routine runs (from the page), a Stop button appears. It kills the running `claude` or fetch script; the run ends as `stopped` (audit `exit=stopped`) and the lock is released. Runs started from `run_routine.py` stop with Ctrl+C instead.
+- **Save as routine:** on each skill card, saves the current model, effort and task as `routines\<name>.json` (read-only runs, enabled, no fetch step; add `fetch` by hand). It asks before overwriting an existing file and refuses duplicate names.
