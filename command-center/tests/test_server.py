@@ -311,3 +311,52 @@ def test_cli_fetch_exit_codes(cc):
     assert cli(server, "withfetch").returncode == 0
     assert cli(server, "nonew").returncode == 0
     assert cli(server, "failfetch").returncode == 1
+
+
+def _make_run(server, rid, body, **meta):
+    server.RUNS_DIR.mkdir(parents=True, exist_ok=True)
+    head = "".join(f"{k}: {v}\n" for k, v in meta.items())
+    (server.RUNS_DIR / f"{rid}.md").write_text(f"---\n{head}---\n\n{body}", encoding="utf-8")
+
+
+def test_artifacts_list_filter_search(cc):
+    server, client, _ = cc
+    a, b, c = "a" * 32, "b" * 32, "c" * 32
+    _make_run(server, a, "Found pattern: MCP gateway", time="2026-12-16T08:00:00+00:00", skill="ai-tracker",
+              routine="ai-tracker-daily", status="done", exit="0")
+    _make_run(server, b, "boom", time="2026-12-15T08:00:00+00:00", skill="secret-checker", routine="", status="failed", exit="1")
+    (server.RUNS_DIR / f"{c}.md").write_text("legacy run without header", encoding="utf-8")
+    (server.RUNS_DIR / "inputs").mkdir(exist_ok=True)
+    (server.RUNS_DIR / "inputs" / f"{a}.md").write_text("DIGEST must not be listed", encoding="utf-8")
+    (server.RUNS_DIR / "notes.md").write_text("not a run id", encoding="utf-8")
+    ids = [x["id"] for x in client.get("/api/artifacts").json()["artifacts"]]
+    assert set(ids) == {a, b, c}
+    got = lambda **p: [x["id"] for x in client.get("/api/artifacts", params=p).json()["artifacts"]]
+    assert got(status="failed") == [b]
+    assert got(name="tracker") == [a]
+    assert got(q="MCP GATEWAY") == [a]
+    assert got(q="nothing-matches") == []
+    assert got(q="legacy") == [c]
+    item = next(x for x in client.get("/api/artifacts").json()["artifacts"] if x["id"] == a)
+    assert item["status"] == "done" and item["routine"] == "ai-tracker-daily" and item["snippet"].startswith("Found pattern")
+    assert len(got(limit=1)) == 1
+
+
+def test_artifact_view_and_guards(cc):
+    server, client, _ = cc
+    a = "d" * 32
+    _make_run(server, a, "full body here", skill="s", routine="r", status="done")
+    r = client.get(f"/api/artifacts/{a}").json()
+    assert r["body"] == "full body here" and r["meta"]["routine"] == "r"
+    assert client.get("/api/artifacts/" + "e" * 32).status_code == 404
+    for bad in ("..%2Fserver", "abc", "inputs", "G" * 32):
+        assert client.get(f"/api/artifacts/{bad}").status_code in (400, 404), bad
+    assert client.get("/api/artifacts", headers={"X-Token": "bad"}).status_code == 401
+    assert client.get(f"/api/artifacts/{a}", headers={"Host": "evil"}).status_code == 403
+
+
+def test_real_run_is_searchable(cc):
+    _, client, _ = cc
+    job = wait_job(client, run(client, task="findme-xyz").json()["job_id"])
+    hits = client.get("/api/artifacts", params={"q": "findme-xyz"}).json()["artifacts"]
+    assert len(hits) == 1 and hits[0]["status"] == "done" and hits[0]["skill"] == "secret-checker"

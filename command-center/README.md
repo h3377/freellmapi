@@ -39,4 +39,4 @@ Deterministic loop that spends tokens only when there is something new.
 4. Schedule it (PC must be on): Claude Desktop scheduled task that runs `python <CC_HOME>\command-center\run_routine.py ai-tracker-daily`, or Task Scheduler:
    `schtasks /create /sc daily /st 08:00 /tn "AI Tracker" /tr "python C:\Users\h3300\.claude\command-center\run_routine.py ai-tracker-daily"`
 5. The review lands in `runs\<id>.md` (with a small front-matter header: time, skill, routine, status). The digest is also kept in `skills\ai-tracker\data\digests\<date>.md`, and seen video ids in `data\seen.json` (delete it to re-fetch).
-Review in the Command Center's Routines card (Run now shows the output). An Artifacts search view over `runs\` is not built yet. Apply ideas in a clean session, and add Lab Notes to `SKILL.md` when a run misses something.
+Review in the Command Center's Routines card (Run now shows the output). Open the **Artifacts** card to search `runs\` by text, skill or routine and status, and click a run to read it. Apply ideas in a clean session, and add Lab Notes to `SKILL.md` when a run misses something.

@@ -54,6 +54,10 @@ MAX_TURNS = 8
 MAX_ROUTINE_FILES = 100
 MAX_ROUTINE_BYTES = 16 * 1024
 AUDIT_TAIL_BYTES = 500 * 1024
+ARTIFACT_ID_RE = re.compile(r"^[0-9a-f]{32}$")
+MAX_ARTIFACT_SCAN = 500
+MAX_ARTIFACT_READ = 256 * 1024
+SEARCH_READ_BYTES = 64 * 1024
 FETCH_NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}\.py$")
 FETCH_TIMEOUT_S = int(os.environ.get("CC_FETCH_TIMEOUT", 120))
 FETCH_MAX_BYTES = 150 * 1024
@@ -544,6 +548,62 @@ async def api_routines_run(req: RoutineRunRequest) -> dict[str, Any]:
     job_id = _start_job(match["skill"], match["model"], match["effort"], match["task"],
                         READ_ONLY_TOOLS, routine=match["name"], fetch=match.get("fetch"))
     return {"job_id": job_id}
+
+
+def _split_front_matter(text: str) -> tuple[dict[str, str], str]:
+    meta: dict[str, str] = {}
+    if not text.startswith("---\n"):
+        return meta, text
+    end = text.find("\n---\n", 4)
+    if end == -1:
+        return meta, text
+    for line in text[4:end].split("\n"):
+        key, sep, value = line.partition(":")
+        if sep:
+            meta[key.strip()] = value.strip()
+    return meta, text[end + 5:].lstrip("\n")
+
+
+def _artifact_files() -> list[Path]:
+    if not RUNS_DIR.is_dir():
+        return []
+    files = [p for p in RUNS_DIR.glob("*.md") if ARTIFACT_ID_RE.match(p.stem) and p.is_file() and not p.is_symlink()]
+    files.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+    return files[:MAX_ARTIFACT_SCAN]
+
+
+@app.get("/api/artifacts")
+async def api_artifacts(q: str = "", name: str = "", status: str = "", limit: int = 50) -> dict[str, Any]:
+    q, name, status = q.strip()[:100].lower(), name.strip()[:64].lower(), status.strip()[:20].lower()
+    limit = max(1, min(limit, 200))
+    out: list[dict[str, Any]] = []
+    for path in _artifact_files():
+        text = _read_capped(path, SEARCH_READ_BYTES)
+        meta, body = _split_front_matter(text)
+        if status and meta.get("status", "").lower() != status:
+            continue
+        if name and name not in meta.get("routine", "").lower() and name not in meta.get("skill", "").lower():
+            continue
+        if q and q not in body.lower() and q not in meta.get("skill", "").lower() and q not in meta.get("routine", "").lower():
+            continue
+        when = meta.get("time") or datetime.fromtimestamp(path.stat().st_mtime, timezone.utc).isoformat(timespec="seconds")
+        out.append({"id": path.stem, "time": when, "skill": meta.get("skill", ""), "routine": meta.get("routine", ""),
+                    "status": meta.get("status", "unknown"), "size": path.stat().st_size,
+                    "snippet": " ".join(body.split())[:160]})
+        if len(out) >= limit:
+            break
+    return {"artifacts": out}
+
+
+@app.get("/api/artifacts/{artifact_id}")
+async def api_artifact(artifact_id: str) -> dict[str, Any]:
+    if not ARTIFACT_ID_RE.match(artifact_id):
+        raise HTTPException(400, "bad id")
+    path = RUNS_DIR / f"{artifact_id}.md"
+    if path.is_symlink() or not path.is_file():
+        raise HTTPException(404, "unknown artifact")
+    meta, body = _split_front_matter(_read_capped(path, MAX_ARTIFACT_READ))
+    return {"id": artifact_id, "meta": meta, "body": body}
 
 
 @app.get("/api/jobs/{job_id}")

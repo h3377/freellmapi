@@ -35,6 +35,9 @@ pre{background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:
 .routine{background:var(--panel2);border:1px solid var(--line);border-radius:10px;padding:10px 12px;margin-bottom:10px}
 .routine .meta{color:var(--mute);font-size:13px;margin:2px 0 6px}
 .pill.off{color:var(--amber)}
+.art{display:block;width:100%;text-align:start;background:var(--panel2);color:var(--text);border:1px solid var(--line);border-radius:8px;padding:8px 10px;margin-bottom:6px;font-weight:400}
+.art small{color:var(--mute);display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+input[type=search]{background:var(--bg);color:var(--text);border:1px solid var(--line);border-radius:8px;padding:6px 8px;font:inherit;min-width:0;flex:1 1 140px}
 .msg{color:var(--mute);font-size:13px;margin-top:6px}.msg.err{color:var(--red)}
 </style>
 </head>
@@ -60,6 +63,18 @@ pre{background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:
     <h2>Routines <small>الروتينات</small></h2>
     <div class="msg" id="routines-msg"></div>
     <div id="routines"></div>
+  </section>
+  <section class="card" id="artifacts-card">
+    <h2>Artifacts <small>المخرجات</small></h2>
+    <div class="row">
+      <input type="search" id="a-q" placeholder="Search text · بحث">
+      <input type="search" id="a-name" placeholder="Skill or routine · مهارة">
+      <select id="a-status"><option value="">any status</option><option>done</option><option>failed</option><option>error</option><option>timeout</option></select>
+      <button class="ghost" id="a-go">Search · بحث</button>
+    </div>
+    <div class="msg" id="a-msg"></div>
+    <div id="a-list"></div>
+    <pre id="a-view" hidden></pre>
   </section>
 </main>
 <script nonce="__NONCE__">
@@ -197,7 +212,29 @@ async function loadRoutines() {
   } catch (e) { msg.className = "msg err"; msg.textContent = e.message; }
 }
 
-loadStatus(); loadSkills(); loadRoutines();
+async function loadArtifacts() {
+  const msg = $("a-msg"), list = $("a-list"); msg.className = "msg"; msg.textContent = ""; list.replaceChildren();
+  const qs = new URLSearchParams({ q: $("a-q").value, name: $("a-name").value, status: $("a-status").value });
+  try {
+    const { artifacts } = await api("/api/artifacts?" + qs.toString());
+    if (!artifacts.length) msg.textContent = "No runs found · لا توجد نتائج";
+    for (const a of artifacts) {
+      const b = el("button", { class: "art" },
+        el("span", { text: a.time.replace("T", " ").slice(0, 16) + "  " + (a.routine || a.skill || "run") + "  [" + a.status + "]" }),
+        el("small", { text: a.snippet }));
+      b.addEventListener("click", async () => {
+        const view = $("a-view");
+        try { const d = await api("/api/artifacts/" + a.id); view.textContent = d.body; view.hidden = false; view.scrollIntoView(); }
+        catch (e) { msg.className = "msg err"; msg.textContent = e.message; }
+      });
+      list.append(b);
+    }
+  } catch (e) { msg.className = "msg err"; msg.textContent = e.message; }
+}
+$("a-go").addEventListener("click", loadArtifacts);
+for (const id of ["a-q", "a-name"]) $(id).addEventListener("keydown", (e) => { if (e.key === "Enter") loadArtifacts(); });
+
+loadStatus(); loadSkills(); loadRoutines(); loadArtifacts();
 </script>
 </body>
 </html>
