@@ -38,7 +38,7 @@ def main(argv: list[str]) -> int:
     try:
         status, _code, text = server.run_job(
             uuid.uuid4().hex, match["skill"], match["model"], match["effort"], match["task"],
-            server.READ_ONLY_TOOLS, routine=match["name"], fetch=match.get("fetch"))
+            server.tools_for(match["skill"], False), routine=match["name"], fetch=match.get("fetch"))
     finally:
         server.release_run_lock()
     sys.stdout.buffer.write(text.encode("utf-8", errors="replace") + b"\n")

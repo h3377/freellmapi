@@ -360,3 +360,59 @@ def test_real_run_is_searchable(cc):
     job = wait_job(client, run(client, task="findme-xyz").json()["job_id"])
     hits = client.get("/api/artifacts", params={"q": "findme-xyz"}).json()["artifacts"]
     assert len(hits) == 1 and hits[0]["status"] == "done" and hits[0]["skill"] == "secret-checker"
+
+
+def _install_replit_skill(home):
+    import shutil
+    shutil.copytree(ROOT / "examples" / "skills" / "replit", home / "skills" / "replit")
+
+
+def test_skill_tools_config_read_and_write(cc):
+    _, client, home = cc
+    _install_replit_skill(home)
+    sk = {s["name"]: s for s in client.get("/api/skills").json()["skills"]}
+    assert sk["replit"]["edit_bash"] is False and "mcp__Replit__publish_app" in sk["replit"]["write_tools"]
+    assert sk["secret-checker"]["edit_bash"] is True and sk["secret-checker"]["write_tools"] == []
+    ro = wait_job(client, run(client, skill="replit").json()["job_id"])["output"]
+    assert "mcp__Replit__search_apps" in ro and "mcp__Replit__read_app_file" in ro
+    assert "publish_app" not in ro and "update_app_using_prompt" not in ro and "'Edit'" not in ro and "'Bash'" not in ro
+    rw = wait_job(client, run(client, skill="replit", allow_write=True, confirm_write=True).json()["job_id"])["output"]
+    assert "mcp__Replit__publish_app" in rw and "mcp__Replit__update_app_using_prompt" in rw
+    assert "'Edit'" not in rw and "'Bash'" not in rw
+    assert run(client, skill="replit", allow_write=True).status_code == 400  # still needs confirmation
+
+
+def test_skill_tools_config_drops_dangerous_entries(cc):
+    _, client, home = cc
+    (home / "skills" / "plain" / "tools.json").write_text(json.dumps({
+        "read_tools": ["Bash", "Edit", "Write", "rm -rf /", "mcp__x__y", "mcp__bad name__z", 5],
+        "write_tools": ["Bash", "Read", "mcp__a__b"]}), encoding="utf-8")
+    ro = wait_job(client, run(client, skill="plain").json()["job_id"])["output"]
+    assert "mcp__x__y" in ro and "'Bash'" not in ro and "'Edit'" not in ro and "'Write'" not in ro and "rm -rf" not in ro
+    rw = wait_job(client, run(client, skill="plain", allow_write=True, confirm_write=True).json()["job_id"])["output"]
+    assert "mcp__a__b" in rw and "'Bash'" not in rw and "'Edit'" not in rw
+
+
+def test_skill_tools_config_ignores_bad_file(cc):
+    _, client, home = cc
+    (home / "skills" / "plain" / "tools.json").write_text("{not json", encoding="utf-8")
+    out = wait_job(client, run(client, skill="plain").json()["job_id"])["output"]
+    assert "'Read', 'Grep'" in out
+
+
+def test_routine_uses_read_tools_only(cc):
+    server, client, home = cc
+    _install_replit_skill(home)
+    (home / "routines" / "rep.json").write_text(json.dumps({
+        "name": "rep", "skill": "replit", "model": "haiku", "effort": "low", "task": "list apps",
+        "schedule": "", "enabled": True}), encoding="utf-8")
+    out = wait_job(client, client.post("/api/routines/run", json={"name": "rep"}).json()["job_id"])["output"]
+    assert "mcp__Replit__search_apps" in out and "publish_app" not in out and "'Bash'" not in out
+
+
+def test_windows_launcher_files():
+    ps1 = (ROOT / "start-command-center.ps1").read_text(encoding="utf-8")
+    bat = (ROOT / "start-command-center.bat").read_bytes().decode()
+    assert "start-command-center.ps1" in bat and "-NoProfile" in bat and "\r\n" in bat
+    assert "127.0.0.1" in ps1 and "server.py" in ps1
+    assert "Invoke-Expression" not in ps1 and "iex " not in ps1.lower()

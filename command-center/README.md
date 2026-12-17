@@ -40,3 +40,17 @@ Deterministic loop that spends tokens only when there is something new.
    `schtasks /create /sc daily /st 08:00 /tn "AI Tracker" /tr "python C:\Users\h3300\.claude\command-center\run_routine.py ai-tracker-daily"`
 5. The review lands in `runs\<id>.md` (with a small front-matter header: time, skill, routine, status). The digest is also kept in `skills\ai-tracker\data\digests\<date>.md`, and seen video ids in `data\seen.json` (delete it to re-fetch).
 Review in the Command Center's Routines card (Run now shows the output). Open the **Artifacts** card to search `runs\` by text, skill or routine and status, and click a run to read it. Apply ideas in a clean session, and add Lab Notes to `SKILL.md` when a run misses something.
+
+## Windows launcher
+Double-click `start-command-center.bat` (runs `start-command-center.ps1`): opens the page if the server is already up, otherwise starts `python server.py` minimized, waits for it, and opens `http://127.0.0.1:5500` (or `CC_PORT`). It asks you to `pip install fastapi uvicorn` if the packages are missing.
+
+## Per-skill tools (`skills\<name>\tools.json`, optional)
+```json
+{"read_tools": ["mcp__Replit__search_apps"], "write_tools": ["mcp__Replit__publish_app"], "edit_bash": false}
+```
+- `read_tools` (Read/Grep/Glob or `mcp__server__tool`) are allowed in normal runs and in routines.
+- `write_tools` (`mcp__server__tool` only) need the *Allow changes* checkbox + confirm. `edit_bash` (default false when the file exists, true when it does not) adds Edit and Bash in write mode.
+- Anything else in the file (Bash, Write, odd strings) is dropped. A broken file is ignored.
+
+## Replit skill
+`examples\skills\replit\` uses the Replit connector already connected to your Claude account (tool names `mcp__Replit__*`; edit `tools.json` if yours differ, check with `/mcp` in Claude Code). Read-only: find apps, list/read files, publish status. Create/update/publish only with *Allow changes* + confirm. The Command Center stores no token and never reads `.env`; if the connector is missing locally, connect it in Claude instead of adding a token here. I did not use `cli-printing-press`: it is not something I could inspect, and the connector makes it unnecessary.

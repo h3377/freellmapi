@@ -126,7 +126,9 @@ function skillCard(skill) {
   effort.value = "medium";
   const task = el("textarea", { placeholder: "Task · المهمة (max 2000)", maxLength: 2000 });
   const write = el("input", { type: "checkbox" });
-  const writeLbl = el("label", { class: "warn" }, write, document.createTextNode("Allow Edit/Bash (not read-only) · السماح بالتعديل"));
+  const grants = (skill.write_tools || []).slice();
+  if (skill.edit_bash) grants.push("Edit", "Bash");
+  const writeLbl = el("label", { class: "warn" }, write, document.createTextNode("Allow changes (not read-only): " + grants.join(", ") + " · السماح بالتعديل"));
   const run = el("button", { text: "Run · تشغيل" });
   const status = el("div", { class: "msg" });
   const out = el("pre", { hidden: true });
@@ -134,7 +136,7 @@ function skillCard(skill) {
   run.addEventListener("click", async () => {
     let confirmWrite = false;
     if (write.checked) {
-      confirmWrite = window.confirm("Run '" + skill.name + "' with Edit and Bash enabled? It may change files.");
+      confirmWrite = window.confirm("Run '" + skill.name + "' with these extra tools enabled: " + grants.join(", ") + "? It may change files or push/deploy.");
       if (!confirmWrite) return;
     }
     run.disabled = true; out.hidden = true; status.className = "msg"; status.textContent = "Starting…";

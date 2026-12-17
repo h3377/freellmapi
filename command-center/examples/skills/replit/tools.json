@@ -1,0 +1,14 @@
+{
+  "read_tools": [
+    "mcp__Replit__search_apps",
+    "mcp__Replit__list_app_files",
+    "mcp__Replit__read_app_file",
+    "mcp__Replit__get_publish_status"
+  ],
+  "write_tools": [
+    "mcp__Replit__create_app_from_prompt",
+    "mcp__Replit__update_app_using_prompt",
+    "mcp__Replit__publish_app"
+  ],
+  "edit_bash": false
+}

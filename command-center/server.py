@@ -65,6 +65,9 @@ FETCH_NO_NEW_EXIT = 10
 ROUTINE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 _.-]{0,63}$")
 READ_ONLY_TOOLS = ["Read", "Grep"]
 WRITE_TOOLS = ["Read", "Grep", "Edit", "Bash"]
+SAFE_READ_BUILTINS = {"Read", "Grep", "Glob"}
+MCP_TOOL_RE = re.compile(r"^mcp__[A-Za-z0-9_.-]{1,80}__[A-Za-z0-9_.-]{1,80}$")
+MAX_TOOLS_FILE_BYTES = 16 * 1024
 
 TOKEN = secrets.token_urlsafe(32)
 JOB_ID_RE = re.compile(r"^[0-9a-f]{32}$")
@@ -147,8 +150,50 @@ def parse_status(text: str) -> dict[str, Any]:
     }
 
 
-def scan_skills() -> list[dict[str, str]]:
-    skills: list[dict[str, str]] = []
+def _load_tools_config(skill_dir: Path) -> dict[str, Any]:
+    """Optional skills/<name>/tools.json: {"read_tools": [...], "write_tools": [...], "edit_bash": bool}.
+
+    read_tools: Read/Grep/Glob or mcp__server__tool names (granted in read-only mode and to routines).
+    write_tools: mcp__server__tool names only, granted only with the write opt-in + confirm.
+    edit_bash: grant Edit+Bash in write mode (default False when tools.json exists, True when it does not,
+    which keeps the original behaviour for skills without the file). Anything else is dropped silently.
+    """
+    import json
+
+    cfg: dict[str, Any] = {"read": [], "write": [], "edit_bash": True}
+    path = skill_dir / "tools.json"
+    try:
+        if path.is_symlink() or not path.is_file():
+            return cfg
+        data = json.loads(_read_capped(path, MAX_TOOLS_FILE_BYTES))
+    except (OSError, ValueError):
+        return cfg
+    if not isinstance(data, dict):
+        return cfg
+    cfg["edit_bash"] = data.get("edit_bash") is True
+    for item in data.get("read_tools", []) if isinstance(data.get("read_tools"), list) else []:
+        if isinstance(item, str) and (item in SAFE_READ_BUILTINS or MCP_TOOL_RE.match(item)) and item not in cfg["read"]:
+            cfg["read"].append(item)
+    for item in data.get("write_tools", []) if isinstance(data.get("write_tools"), list) else []:
+        if isinstance(item, str) and MCP_TOOL_RE.match(item) and item not in cfg["write"]:
+            cfg["write"].append(item)
+    return cfg
+
+
+def tools_for(skill: str, write: bool) -> list[str]:
+    """Tool list for `claude --allowedTools`. Unknown skill -> read-only base."""
+    cfg = _load_tools_config(SKILLS_DIR / skill) if skill in {s["name"] for s in scan_skills()} else {
+        "read": [], "write": [], "edit_bash": False}
+    tools = list(READ_ONLY_TOOLS) + [t for t in cfg["read"] if t not in READ_ONLY_TOOLS]
+    if write:
+        tools += cfg["write"]
+        if cfg["edit_bash"]:
+            tools += ["Edit", "Bash"]
+    return tools
+
+
+def scan_skills() -> list[dict[str, Any]]:
+    skills: list[dict[str, Any]] = []
     if not SKILLS_DIR.is_dir():
         return skills
     for child in sorted(SKILLS_DIR.iterdir(), key=lambda p: p.name.lower()):
@@ -171,7 +216,9 @@ def scan_skills() -> list[dict[str, str]]:
             if line and not line.startswith("#"):
                 desc = line
                 break
-        skills.append({"name": child.name, "description": desc[:240]})
+        cfg = _load_tools_config(child)
+        skills.append({"name": child.name, "description": desc[:240],
+                       "write_tools": cfg["write"], "edit_bash": cfg["edit_bash"]})
     return skills
 
 
@@ -521,7 +568,7 @@ async def api_skills_run(req: RunRequest) -> dict[str, Any]:
         raise HTTPException(400, "bad task")
     if req.allow_write and not req.confirm_write:
         raise HTTPException(400, "write access needs explicit confirmation")
-    tools = WRITE_TOOLS if req.allow_write else READ_ONLY_TOOLS
+    tools = tools_for(req.skill, req.allow_write)
     return {"job_id": _start_job(req.skill, req.model, req.effort, req.task, tools)}
 
 
@@ -546,7 +593,7 @@ async def api_routines_run(req: RoutineRunRequest) -> dict[str, Any]:
     if not match["enabled"]:
         raise HTTPException(400, "routine is disabled")
     job_id = _start_job(match["skill"], match["model"], match["effort"], match["task"],
-                        READ_ONLY_TOOLS, routine=match["name"], fetch=match.get("fetch"))
+                        tools_for(match["skill"], False), routine=match["name"], fetch=match.get("fetch"))
     return {"job_id": job_id}
 
 
