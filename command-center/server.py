@@ -27,7 +27,7 @@ from typing import Any
 
 import uvicorn
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from pydantic import BaseModel, Field
 
 APP_DIR = Path(__file__).resolve().parent
@@ -578,9 +578,43 @@ class RunRequest(BaseModel):
 
 
 # --------------------------------------------------------------------------- routes
+UI_DIST = APP_DIR / "ui" / "dist"
+UI_ASSET_RE = re.compile(r"^[A-Za-z0-9._-]{1,120}$")
+UI_ASSET_TYPES = {".js": "text/javascript", ".css": "text/css", ".woff2": "font/woff2", ".woff": "font/woff",
+                  ".svg": "image/svg+xml", ".png": "image/png"}
+
+
 @app.get("/", response_class=HTMLResponse)
 def index() -> HTMLResponse:
+    if (UI_DIST / "index.html").is_file():
+        return _ui_page()
     return _page("index.html")
+
+
+@app.get("/classic", response_class=HTMLResponse)
+def classic() -> HTMLResponse:
+    return _page("index.html")
+
+
+def _ui_page() -> HTMLResponse:
+    """The built Mind dashboard (ui/dist). Scripts only from this server; the token goes in a meta tag."""
+    html = (UI_DIST / "index.html").read_text(encoding="utf-8").replace("__TOKEN__", TOKEN)
+    csp = (
+        "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self'; "
+        "img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+    )
+    return HTMLResponse(html, headers={"Content-Security-Policy": csp})
+
+
+@app.get("/assets/{name}")
+def ui_asset(name: str) -> FileResponse:
+    suffix = Path(name).suffix.lower()
+    if not UI_ASSET_RE.match(name) or name.startswith(".") or suffix not in UI_ASSET_TYPES:
+        raise HTTPException(404, "not found")
+    path = UI_DIST / "assets" / name
+    if path.is_symlink() or not path.is_file():
+        raise HTTPException(404, "not found")
+    return FileResponse(path, media_type=UI_ASSET_TYPES[suffix])
 
 
 @app.get("/brain", response_class=HTMLResponse)
@@ -858,7 +892,7 @@ def scan_brain() -> dict[str, Any]:
             "notes": total, "links": len(edge_list), "orphans": len(orphans),
             "maturity": round(100 * sum(1 for d in degree if d >= 2) / total) if total else 0,
             "avg_links": round(2 * len(edge_list) / total, 2) if total else 0,
-            "recent_7d": recent, "velocity": velocity, "stale": stale,
+            "recent_7d": recent, "prev_7d": prev, "velocity": velocity, "stale": stale,
         },
         "clusters": clusters,
         "hubs": [{"id": h["id"], "label": h["label"], "degree": h["degree"]} for h in hubs],

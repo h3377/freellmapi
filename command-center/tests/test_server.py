@@ -1,6 +1,7 @@
 import importlib
 import json
 import os
+import re
 import stat
 import sys
 import time
@@ -104,7 +105,7 @@ def run(client, **over):
 
 def test_index_served_with_token_and_csp(cc):
     server, client, _ = cc
-    r = client.get("/")
+    r = client.get("/classic")
     assert r.status_code == 200
     assert server.TOKEN in r.text and "__TOKEN__" not in r.text and "__NONCE__" not in r.text
     assert "script-src 'nonce-" in r.headers["content-security-policy"]
@@ -491,7 +492,7 @@ def test_brain_page_served(cc):
     r = client.get("/brain")
     assert r.status_code == 200 and server.TOKEN in r.text and "__NONCE__" not in r.text
     assert "script-src 'nonce-" in r.headers["content-security-policy"]
-    assert "/brain" in client.get("/").text
+    assert "/brain" in client.get("/classic").text
 
 
 def test_cli_printing_press_example_skill(cc):
@@ -717,7 +718,45 @@ def test_today_counts(cc):
 
 def test_index_has_widgets_and_no_inline_style(cc):
     _, client, _ = cc
-    html = client.get("/").text
+    html = client.get("/classic").text
     for marker in ('id="today-card"', 'id="note-card"', 'id="reset-layout"', "cc-layout-v1"):
         assert marker in html
     assert " style=" not in html and "innerHTML" not in html
+
+
+# ---------------------------------------------------------------- Mind UI (ui/dist)
+def test_mind_ui_served_with_strict_scripts(cc):
+    server, client, _ = cc
+    if not (server.UI_DIST / "index.html").is_file():
+        pytest.skip("ui not built")
+    r = client.get("/")
+    assert r.status_code == 200 and server.TOKEN in r.text and "__TOKEN__" not in r.text
+    csp = r.headers["content-security-policy"]
+    assert "script-src 'self';" in csp and "unsafe-eval" not in csp and "frame-ancestors 'none'" in csp
+    script = re.search(r'src="/assets/([^"]+\.js)"', r.text).group(1)
+    a = client.get(f"/assets/{script}")
+    assert a.status_code == 200 and a.headers["content-type"].startswith("text/javascript")
+    src = ROOT / "ui" / "src"
+    for f in list(src.rglob("*.ts")) + list(src.rglob("*.tsx")):
+        text = f.read_text(encoding="utf-8")
+        for banned in ("dangerouslySetInnerHTML", "innerHTML", "eval(", "new Function"):
+            assert banned not in text, f"{banned} in {f.name}"
+
+
+def test_classic_page_still_available(cc):
+    _, client, _ = cc
+    r = client.get("/classic")
+    assert r.status_code == 200 and 'id="today-card"' in r.text
+
+
+def test_asset_route_guards(cc, tmp_path):
+    server, client, _ = cc
+    for bad in ("..%2Fserver.py", "x.py", ".hidden.js", "nope.js", "a" * 130 + ".js"):
+        assert client.get(f"/assets/{bad}").status_code == 404
+    assert client.get("/assets/x.js", headers={"host": "evil.com"}).status_code == 403
+
+
+def test_brain_has_prev_week(cc):
+    _, client, _ = cc
+    m = client.get("/api/brain").json()["metrics"]
+    assert "prev_7d" in m and "recent_7d" in m

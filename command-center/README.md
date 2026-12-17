@@ -68,6 +68,15 @@ Cockpit view of your `.claude` folder: a link graph plus panels for notes/links,
 - **Stop:** while a skill or routine runs (from the page), a Stop button appears. It kills the running `claude` or fetch script; the run ends as `stopped` (audit `exit=stopped`) and the lock is released. Runs started from `run_routine.py` stop with Ctrl+C instead.
 - **Save as routine:** on each skill card, saves the current model, effort and task as `routines\<name>.json` (read-only runs, enabled, no fetch step; add `fetch` by hand). It asks before overwriting an existing file and refuses duplicate names.
 
+## Mind · العقل (the main screen, `/`)
+One screen with the knowledge graph in the center and Today, Health, Skills, Routines, Today's note and Recent outputs around it. Designed in Lovable with made-up sample data only, then brought home and wired to this server's API; nothing of yours was sent to Lovable.
+- Graph: zoom, pan, click a note to see its links, filter by type; orphans sit in an outer ring.
+- Health: checks grouped into Core files, Agents, Integrations and Hooks, folded by default.
+- Ctrl+K opens the command palette (jump to a note, open a skill, run a routine). `/` focuses skill search. Ctrl+S saves the note.
+- The older card dashboard is still at `/classic`, and the old graph page at `/brain`.
+- The built app is committed in `ui/dist`, so the PC needs only Python. To change the UI: `cd ui`, `npm install`, `npm run build`.
+- Security: scripts load only from this server (`script-src 'self'`, no inline scripts); the token is placed in a `<meta>` tag; all output is shown as text. Inline styles are allowed because the dialog library needs them.
+
 ## Daily widgets (top of the dashboard)
 - **Today · اليوم:** live clock, the date in English and Arabic with the Hijri (Umm al-Qura) date, and tiles for today's runs (done / failed), routines that ran today out of those enabled, `.claude` notes changed since midnight, and open to-dos from today's note. Refreshes every minute.
 - **Today's note · ملاحظة اليوم:** one plain-text note per day, saved to `command-center\notes\YYYY-MM-DD.md` (change with `CC_NOTES`). Saves on the Save button, Ctrl+S, or leaving the box. Lines like `- [ ] task` count as open to-dos, `- [x] task` as done. Max 20,000 characters; the folder is git-ignored.
