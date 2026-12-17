@@ -15,6 +15,7 @@ import os
 import re
 import secrets
 import shutil
+import signal
 import subprocess
 import sys
 import threading
@@ -63,6 +64,10 @@ FETCH_TIMEOUT_S = int(os.environ.get("CC_FETCH_TIMEOUT", 120))
 FETCH_MAX_BYTES = 150 * 1024
 FETCH_NO_NEW_EXIT = 10
 ROUTINE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 _.-]{0,63}$")
+SKILL_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 _.-]{0,79}$")
+LOCK_STALE_S = JOB_TIMEOUT_S + FETCH_TIMEOUT_S + 60
+MAX_KEPT_JOBS = 50
+CLAUDE_FIXED_ARG = "Follow the task given on standard input."
 READ_ONLY_TOOLS = ["Read", "Grep"]
 WRITE_TOOLS = ["Read", "Grep", "Edit", "Bash"]
 SAFE_READ_BUILTINS = {"Read", "Grep", "Glob"}
@@ -101,6 +106,31 @@ def _read_capped(path: Path, limit: int) -> str:
     with path.open("rb") as fh:
         raw = fh.read(limit)
     return raw.decode("utf-8", errors="replace").lstrip("\ufeff").replace("\r\n", "\n")
+
+
+def _popen_kwargs() -> dict[str, Any]:
+    """Own process group on POSIX so a stop/timeout can kill grandchildren too."""
+    return {} if os.name == "nt" else {"start_new_session": True}
+
+
+def _kill_tree(proc: subprocess.Popen) -> None:
+    """Kill a process and its children. On Windows `claude` is often a .cmd shim, so a plain
+    kill() would stop cmd.exe but leave node running and holding the output pipe open."""
+    if proc.poll() is not None:
+        return
+    try:
+        if os.name == "nt":
+            subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)],
+                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                           timeout=15)
+        else:
+            os.killpg(proc.pid, signal.SIGKILL)
+    except (OSError, subprocess.SubprocessError):
+        pass
+    try:
+        proc.kill()
+    except OSError:
+        pass
 
 
 def _audit(skill: str, model: str, exit_code: int | str, routine: str = "") -> None:
@@ -198,7 +228,9 @@ def scan_skills() -> list[dict[str, Any]]:
         return skills
     for child in sorted(SKILLS_DIR.iterdir(), key=lambda p: p.name.lower()):
         skill_md = child / "SKILL.md"
-        if child.is_symlink() or not child.is_dir() or not skill_md.is_file():
+        if not SKILL_NAME_RE.match(child.name):
+            continue  # odd names (tabs, newlines, quotes) never reach prompts, logs or argv
+        if child.is_symlink() or not child.is_dir() or skill_md.is_symlink() or not skill_md.is_file():
             continue
         text = _read_capped(skill_md, MAX_SKILL_FILE_BYTES)
         desc = ""
@@ -323,7 +355,7 @@ def _register(job_id: str, proc: subprocess.Popen) -> None:
     with _proc_lock:
         _procs[job_id] = proc
         if job_id in _stopped:  # stop was requested before the process existed
-            proc.kill()
+            _kill_tree(proc)
 
 
 def _unregister(job_id: str) -> None:
@@ -335,8 +367,8 @@ def request_stop(job_id: str) -> None:
     with _proc_lock:
         _stopped.add(job_id)
         proc = _procs.get(job_id)
-        if proc is not None:
-            proc.kill()
+    if proc is not None:
+        _kill_tree(proc)
 
 
 def acquire_run_lock() -> bool:
@@ -347,7 +379,7 @@ def acquire_run_lock() -> bool:
             fd = os.open(RUN_LOCK, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
         except FileExistsError:
             try:
-                if time.time() - RUN_LOCK.stat().st_mtime > JOB_TIMEOUT_S + 60:
+                if time.time() - RUN_LOCK.stat().st_mtime > LOCK_STALE_S:
                     RUN_LOCK.unlink()  # stale lock from a crashed run
                     continue
             except OSError:
@@ -370,8 +402,10 @@ def execute_claude(job_id: str, skill: str, model: str, effort: str, prompt: str
                    tools: list[str], routine: str = "") -> tuple[str, int | str, str]:
     """Run `claude -p` once; write runs/<id>.md and the audit line. No locking here."""
     exe = shutil.which(CLAUDE_BIN) or CLAUDE_BIN
+    # The prompt (which holds user task text) goes in on stdin, never on the command line:
+    # on Windows a .cmd shim runs through cmd.exe, which would interpret & | " and cut at newlines.
     argv = [
-        exe, "-p", prompt,
+        exe, "-p", CLAUDE_FIXED_ARG,
         "--model", model,
         "--allowedTools", *tools,
         "--max-turns", str(MAX_TURNS),
@@ -381,10 +415,16 @@ def execute_claude(job_id: str, skill: str, model: str, effort: str, prompt: str
     try:
         proc = subprocess.Popen(
             argv, shell=False, cwd=str(CC_HOME),
-            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, **_popen_kwargs(),
         )
         _register(job_id, proc)
-        timer = threading.Timer(JOB_TIMEOUT_S, lambda: (_flag(), proc.kill()))
+        try:
+            assert proc.stdin is not None
+            proc.stdin.write(prompt.encode("utf-8"))
+            proc.stdin.close()
+        except OSError:
+            pass  # the process exited early; its output explains why
+        timer = threading.Timer(JOB_TIMEOUT_S, lambda: (_flag(), _kill_tree(proc)))
         flags = {"timeout": False}
 
         def _flag() -> None:
@@ -401,7 +441,7 @@ def execute_claude(job_id: str, skill: str, model: str, effort: str, prompt: str
                 if len(chunk) > room:
                     out += chunk[: max(room, 0)]
                     truncated = True
-                    proc.kill()
+                    _kill_tree(proc)
                     break
                 out += chunk
             proc.wait()
@@ -455,7 +495,7 @@ def run_fetch(job_id: str, skill: str, fetch: str) -> tuple[str, str]:
     try:
         proc = subprocess.Popen(
             [sys.executable, str(script)], shell=False, cwd=str(script.parent),
-            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, **_popen_kwargs(),
         )
     except OSError as exc:
         return "error", f"fetch script could not start: {type(exc).__name__}"
@@ -463,7 +503,7 @@ def run_fetch(job_id: str, skill: str, fetch: str) -> tuple[str, str]:
     try:
         out_bytes, err_bytes = proc.communicate(timeout=FETCH_TIMEOUT_S)
     except subprocess.TimeoutExpired:
-        proc.kill()
+        _kill_tree(proc)
         proc.communicate()
         return "error", f"fetch script timed out after {FETCH_TIMEOUT_S} s"
     finally:
@@ -535,12 +575,12 @@ class RunRequest(BaseModel):
 
 # --------------------------------------------------------------------------- routes
 @app.get("/", response_class=HTMLResponse)
-async def index() -> HTMLResponse:
+def index() -> HTMLResponse:
     return _page("index.html")
 
 
 @app.get("/brain", response_class=HTMLResponse)
-async def brain_page() -> HTMLResponse:
+def brain_page() -> HTMLResponse:
     return _page("brain.html")
 
 
@@ -556,7 +596,7 @@ def _page(name: str) -> HTMLResponse:
 
 
 @app.get("/api/status")
-async def api_status() -> dict[str, Any]:
+def api_status() -> dict[str, Any]:
     if not STATUS_FILE.is_file():
         return {"available": False, "present": 0, "missing": 0, "items": []}
     parsed = parse_status(_read_capped(STATUS_FILE, MAX_STATUS_FILE_BYTES))
@@ -565,10 +605,22 @@ async def api_status() -> dict[str, Any]:
     return parsed
 
 
+_rerun_lock = threading.Lock()
+
+
 @app.post("/api/status/rerun")
-async def api_status_rerun() -> dict[str, Any]:
+def api_status_rerun() -> dict[str, Any]:
     if not MASTERMIND_PS1.is_file():
         raise HTTPException(404, "Mastermind.ps1 not found")
+    if not _rerun_lock.acquire(blocking=False):
+        raise HTTPException(409, "a re-run is already in progress")
+    try:
+        return _rerun_mastermind()
+    finally:
+        _rerun_lock.release()
+
+
+def _rerun_mastermind() -> dict[str, Any]:
     exe = shutil.which(POWERSHELL_BIN) or POWERSHELL_BIN
     argv = [exe, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(MASTERMIND_PS1)]
     try:
@@ -584,7 +636,7 @@ async def api_status_rerun() -> dict[str, Any]:
 
 
 @app.get("/api/skills")
-async def api_skills() -> dict[str, Any]:
+def api_skills() -> dict[str, Any]:
     return {"skills": scan_skills()}
 
 
@@ -603,6 +655,9 @@ def _start_job(skill: str, model: str, effort: str, task: str, tools: list[str],
         if _running_job is not None or not acquire_run_lock():
             raise HTTPException(409, "another job is running")
         _running_job = job_id
+        finished = [k for k, v in _jobs.items() if v["status"] != "running"]
+        for old in finished[: max(0, len(finished) - MAX_KEPT_JOBS)]:
+            del _jobs[old]  # bounded memory over long uptimes (dicts keep insertion order)
         _jobs[job_id] = {"status": "running", "skill": skill, "model": model,
                          "started": time.time(), "output": "", "exit_code": None}
     threading.Thread(
@@ -612,7 +667,7 @@ def _start_job(skill: str, model: str, effort: str, task: str, tools: list[str],
 
 
 @app.post("/api/skills/run")
-async def api_skills_run(req: RunRequest) -> dict[str, Any]:
+def api_skills_run(req: RunRequest) -> dict[str, Any]:
     if req.skill not in {s["name"] for s in scan_skills()}:
         raise HTTPException(400, "unknown skill")
     if req.model not in MODELS:
@@ -632,7 +687,7 @@ class RoutineRunRequest(BaseModel):
 
 
 @app.get("/api/routines")
-async def api_routines() -> dict[str, Any]:
+def api_routines() -> dict[str, Any]:
     routines = scan_routines()
     for r in routines:
         r.pop("task", None)  # task text stays server-side
@@ -641,7 +696,7 @@ async def api_routines() -> dict[str, Any]:
 
 
 @app.post("/api/routines/run")
-async def api_routines_run(req: RoutineRunRequest) -> dict[str, Any]:
+def api_routines_run(req: RoutineRunRequest) -> dict[str, Any]:
     match = next((r for r in scan_routines() if r["name"] == req.name and not r["error"]), None)
     if match is None:
         raise HTTPException(400, "unknown or invalid routine")
@@ -701,6 +756,11 @@ def scan_brain() -> dict[str, Any]:
     for pattern in BRAIN_GLOBS:
         for path in CC_HOME.glob(pattern):
             if path.is_symlink() or not path.is_file():
+                continue
+            try:
+                if CC_HOME not in path.resolve().parents:
+                    continue  # reached through a symlinked folder that points outside
+            except OSError:
                 continue
             rel = path.relative_to(CC_HOME).as_posix()
             if rel.startswith("command-center/"):
@@ -805,12 +865,12 @@ def scan_brain() -> dict[str, Any]:
 
 
 @app.get("/api/brain")
-async def api_brain() -> dict[str, Any]:
+def api_brain() -> dict[str, Any]:
     return scan_brain()
 
 
 @app.get("/api/artifacts")
-async def api_artifacts(q: str = "", name: str = "", status: str = "", limit: int = 50) -> dict[str, Any]:
+def api_artifacts(q: str = "", name: str = "", status: str = "", limit: int = 50) -> dict[str, Any]:
     q, name, status = q.strip()[:100].lower(), name.strip()[:64].lower(), status.strip()[:20].lower()
     limit = max(1, min(limit, 200))
     out: list[dict[str, Any]] = []
@@ -833,7 +893,7 @@ async def api_artifacts(q: str = "", name: str = "", status: str = "", limit: in
 
 
 @app.get("/api/artifacts/{artifact_id}")
-async def api_artifact(artifact_id: str) -> dict[str, Any]:
+def api_artifact(artifact_id: str) -> dict[str, Any]:
     if not ARTIFACT_ID_RE.match(artifact_id):
         raise HTTPException(400, "bad id")
     path = RUNS_DIR / f"{artifact_id}.md"
@@ -868,7 +928,7 @@ class SaveRoutineRequest(BaseModel):
 
 
 @app.post("/api/routines/save")
-async def api_routines_save(req: SaveRoutineRequest) -> dict[str, Any]:
+def api_routines_save(req: SaveRoutineRequest) -> dict[str, Any]:
     import json
 
     if not ROUTINE_NAME_RE.match(req.name):
@@ -896,6 +956,7 @@ async def api_routines_save(req: SaveRoutineRequest) -> dict[str, Any]:
     data = {"name": req.name, "skill": req.skill, "model": req.model, "effort": req.effort,
             "task": req.task, "schedule": req.schedule, "enabled": True}
     tmp = target.with_suffix(".json.tmp")
+    tmp.unlink(missing_ok=True)  # never write through a leftover file or link
     tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8", newline="\n")
     os.replace(tmp, target)
     return {"saved": target.name}

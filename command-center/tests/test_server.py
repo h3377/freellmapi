@@ -24,15 +24,19 @@ STATUS = """# Mastermind status
 """
 
 STUB = """#!{py}
-import sys, time, os
+import subprocess, sys, time, os
 argv = sys.argv[1:]
-prompt = argv[argv.index("-p") + 1]
+prompt = sys.stdin.read()
+if "SPAWN" in prompt:
+    subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])  # grandchild keeps stdout open
+    time.sleep(30)
 if "SLEEP" in prompt:
     time.sleep(30)
 if "FLOOD" in prompt:
     sys.stdout.write("x" * 100000)
     sys.stdout.flush()
 print("ARGV:" + repr(argv))
+print("PROMPT:" + prompt)
 """
 
 
@@ -585,3 +589,70 @@ def test_save_routine_rejections(cc):
     assert client.post("/api/routines/save", json=ok, headers={"X-Token": "bad"}).status_code == 401
     assert client.post("/api/routines/save", json=ok, headers={"Host": "evil"}).status_code == 403
     assert not (home / "routines" / "evil.json").exists() and not (home.parent / "evil.json").exists()
+
+
+def test_task_text_never_on_command_line(cc):
+    _, client, _ = cc
+    out = wait_job(client, run(client, task='TASKMARK & calc | "q" %PATH% ^\nsecond line').json()["job_id"])["output"]
+    argv_line = next(l for l in out.split("\n") if l.startswith("ARGV:"))
+    assert "TASKMARK" not in argv_line and "Follow the task given on standard input." in argv_line
+    assert "PROMPT:" in out and "TASKMARK & calc" in out and "second line" in out
+
+
+def test_stop_kills_grandchildren(cc):
+    _, client, _ = cc
+    job_id = run(client, task="SPAWN").json()["job_id"]
+    time.sleep(0.8)
+    t0 = time.time()
+    client.post(f"/api/jobs/{job_id}/stop")
+    _wait_status(client, job_id, "stopped", seconds=6)
+    assert time.time() - t0 < 6
+
+
+def test_timeout_kills_grandchildren(cc):
+    _, client, _ = cc
+    t0 = time.time()
+    job = wait_job(client, run(client, task="SPAWN").json()["job_id"])
+    assert job["status"] == "timeout" and time.time() - t0 < 7
+
+
+def test_odd_skill_names_and_symlinked_skill_md_hidden(cc, tmp_path):
+    _, client, home = cc
+    (home / "skills" / "bad\tname").mkdir()
+    (home / "skills" / "bad\tname" / "SKILL.md").write_text("x", encoding="utf-8")
+    outside = tmp_path / "outside.md"
+    outside.write_text("secret", encoding="utf-8")
+    (home / "skills" / "linked").mkdir()
+    (home / "skills" / "linked" / "SKILL.md").symlink_to(outside)
+    names = {s["name"] for s in client.get("/api/skills").json()["skills"]}
+    assert "bad\tname" not in names and "linked" not in names
+    assert run(client, skill="linked").status_code == 400
+
+
+def test_brain_skips_symlinked_folders_outside_home(cc, tmp_path):
+    _, client, home = cc
+    ext = tmp_path / "ext"
+    ext.mkdir()
+    (ext / "leak.md").write_text("outside", encoding="utf-8")
+    (home / "rules").mkdir(exist_ok=True)
+    (home / "rules" / "linked").symlink_to(ext, target_is_directory=True)
+    ids = [n["id"] for n in client.get("/api/brain").json()["nodes"]]
+    assert not any("leak" in i for i in ids)
+
+
+def test_jobs_memory_is_bounded(cc):
+    server, client, _ = cc
+    for i in range(server.MAX_KEPT_JOBS + 5):
+        server._jobs[f"{i:032x}"] = {"status": "done", "output": "x"}
+    wait_job(client, run(client).json()["job_id"])
+    assert len(server._jobs) <= server.MAX_KEPT_JOBS + 1
+
+
+def test_rerun_refuses_concurrent_calls(cc):
+    server, client, home = cc
+    (home / "Mastermind.ps1").write_text("# stub", encoding="utf-8")
+    assert server._rerun_lock.acquire(blocking=False)
+    try:
+        assert client.post("/api/status/rerun").status_code == 409
+    finally:
+        server._rerun_lock.release()

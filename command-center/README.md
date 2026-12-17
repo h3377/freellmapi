@@ -67,3 +67,9 @@ Cockpit view of your `.claude` folder: a link graph plus panels for notes/links,
 ## Stop and Save as routine
 - **Stop:** while a skill or routine runs (from the page), a Stop button appears. It kills the running `claude` or fetch script; the run ends as `stopped` (audit `exit=stopped`) and the lock is released. Runs started from `run_routine.py` stop with Ctrl+C instead.
 - **Save as routine:** on each skill card, saves the current model, effort and task as `routines\<name>.json` (read-only runs, enabled, no fetch step; add `fetch` by hand). It asks before overwriting an existing file and refuses duplicate names.
+
+## Security notes
+- The task text is sent to `claude` on **stdin**, never on the command line. On Windows `claude` is often a `.cmd` shim that runs through `cmd.exe`, which would treat `&`, `|`, `"` and newlines in a command-line argument as syntax. Only fixed words (model, tool names, one fixed instruction) are on the command line.
+- Stop and timeout kill the whole process tree (`taskkill /T` on Windows), so a `.cmd` shim cannot leave `claude` running.
+- Skill folders with unusual names (tabs, quotes, newlines) and symlinked `SKILL.md` files are ignored; the Second Brain scan skips folders that link outside the `.claude` folder.
+- Anyone logged in to the same PC can open `127.0.0.1:5500` and get the page token. Do not run it on a shared machine.
