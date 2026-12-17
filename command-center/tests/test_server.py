@@ -61,6 +61,7 @@ def cc(tmp_path, monkeypatch):
     stub.write_text(STUB.format(py=sys.executable), encoding="utf-8")
     stub.chmod(stub.stat().st_mode | stat.S_IEXEC)
     monkeypatch.setenv("CC_HOME", str(home))
+    monkeypatch.setenv("CC_RUNS", str(tmp_path / "runs"))
     monkeypatch.setenv("CC_PORT", PORT)
     monkeypatch.setenv("CC_CLAUDE", str(stub))
     monkeypatch.setenv("CC_JOB_TIMEOUT", "2")
@@ -68,8 +69,6 @@ def cc(tmp_path, monkeypatch):
     monkeypatch.syspath_prepend(str(ROOT))
     sys.modules.pop("server", None)
     server = importlib.import_module("server")
-    server.RUNS_DIR = tmp_path / "runs"
-    server.AUDIT_LOG = server.RUNS_DIR / "audit.log"
     client = TestClient(server.app, base_url=f"http://127.0.0.1:{PORT}")
     client.headers.update({"X-Token": server.TOKEN})
     return server, client, home
@@ -217,3 +216,50 @@ def test_routine_run_busy_and_guards(cc):
     wait_job(client, first.json()["job_id"])
     assert client.get("/api/routines", headers={"X-Token": "bad"}).status_code == 401
     assert client.post("/api/routines/run", json={"name": "daily"}, headers={"Host": "evil"}).status_code == 403
+
+
+def cli(server, *args):
+    import subprocess
+    r = subprocess.run([sys.executable, str(ROOT / "run_routine.py"), *args],
+                       capture_output=True, text=True, env=dict(os.environ), timeout=30)
+    return r
+
+
+def test_cli_list_and_run(cc):
+    server, client, home = cc
+    r = cli(server, "list")
+    assert r.returncode == 0
+    assert "daily\tenabled" in r.stdout and "off\tdisabled" in r.stdout and "ERROR" in r.stdout
+    r = cli(server, "daily")
+    assert r.returncode == 0, r.stderr
+    assert "SECRET-TASK-TEXT" in r.stdout and "'Read', 'Grep'" in r.stdout and "'Edit'" not in r.stdout
+    audit = server.AUDIT_LOG.read_text()
+    assert "routine=daily" in audit and "SECRET-TASK-TEXT" not in audit
+    assert not server.RUN_LOCK.exists()
+
+
+def test_cli_rejections(cc):
+    server, _, _ = cc
+    for name in ("off", "badmodel", "missing", "../daily", "daily.json"):
+        assert cli(server, name).returncode == 2, name
+    assert cli(server).returncode == 2
+    assert cli(server, "a", "b").returncode == 2
+
+
+def test_cli_lock_blocks_and_page_shares_it(cc):
+    server, client, _ = cc
+    assert server.acquire_run_lock()
+    try:
+        assert cli(server, "daily").returncode == 3
+        assert run(client).status_code == 409
+    finally:
+        server.release_run_lock()
+    again = run(client)
+    assert again.status_code == 200  # free again
+    wait_job(client, again.json()["job_id"])
+
+
+def test_cli_failure_exit_code(cc, monkeypatch):
+    server, _, _ = cc
+    monkeypatch.setenv("CC_CLAUDE", "/nonexistent/claude")
+    assert cli(server, "daily").returncode == 1

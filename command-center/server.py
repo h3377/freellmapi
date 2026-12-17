@@ -33,7 +33,7 @@ CC_HOME = Path(os.environ.get("CC_HOME", APP_DIR.parent)).resolve()
 SKILLS_DIR = CC_HOME / "skills"
 STATUS_FILE = CC_HOME / "MASTERMIND_STATUS.md"
 MASTERMIND_PS1 = CC_HOME / "Mastermind.ps1"
-RUNS_DIR = APP_DIR / "runs"
+RUNS_DIR = Path(os.environ.get("CC_RUNS", APP_DIR / "runs")).resolve()
 AUDIT_LOG = RUNS_DIR / "audit.log"
 ROUTINES_DIR = CC_HOME / "routines"
 
@@ -236,8 +236,39 @@ def scan_routines() -> list[dict[str, Any]]:
 
 
 # --------------------------------------------------------------------------- jobs
-def _run_claude(job_id: str, skill: str, model: str, effort: str, prompt: str, tools: list[str], routine: str = "") -> None:
-    global _running_job
+RUN_LOCK = RUNS_DIR / ".run.lock"
+
+
+def acquire_run_lock() -> bool:
+    """Cross-process one-job-at-a-time lock (web page and run_routine.py share it)."""
+    RUNS_DIR.mkdir(parents=True, exist_ok=True)
+    for _ in range(2):
+        try:
+            fd = os.open(RUN_LOCK, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        except FileExistsError:
+            try:
+                if time.time() - RUN_LOCK.stat().st_mtime > JOB_TIMEOUT_S + 60:
+                    RUN_LOCK.unlink()  # stale lock from a crashed run
+                    continue
+            except OSError:
+                pass
+            return False
+        with os.fdopen(fd, "w") as fh:
+            fh.write(str(os.getpid()))
+        return True
+    return False
+
+
+def release_run_lock() -> None:
+    try:
+        RUN_LOCK.unlink()
+    except OSError:
+        pass
+
+
+def execute_claude(job_id: str, skill: str, model: str, effort: str, prompt: str,
+                   tools: list[str], routine: str = "") -> tuple[str, int | str, str]:
+    """Run `claude -p` once; write runs/<id>.md and the audit line. No locking here."""
     exe = shutil.which(CLAUDE_BIN) or CLAUDE_BIN
     argv = [
         exe, "-p", prompt,
@@ -293,6 +324,17 @@ def _run_claude(job_id: str, skill: str, model: str, effort: str, prompt: str, t
     except OSError:
         pass
     _audit(skill, model, exit_code, routine)
+    return status, exit_code, text
+
+
+def _run_claude(job_id: str, skill: str, model: str, effort: str, prompt: str, tools: list[str], routine: str = "") -> None:
+    global _running_job
+    try:
+        status, exit_code, text = execute_claude(job_id, skill, model, effort, prompt, tools, routine)
+    except Exception as exc:  # noqa: BLE001
+        status, exit_code, text = "error", "n/a", f"runner error: {type(exc).__name__}"
+    finally:
+        release_run_lock()
     with _jobs_lock:
         _jobs[job_id].update(status=status, exit_code=exit_code, output=text, finished=time.time())
         _running_job = None
@@ -365,7 +407,7 @@ def _start_job(skill: str, model: str, effort: str, task: str, tools: list[str],
     prompt = _build_prompt(skill, effort, task)
     job_id = uuid.uuid4().hex
     with _jobs_lock:
-        if _running_job is not None:
+        if _running_job is not None or not acquire_run_lock():
             raise HTTPException(409, "another job is running")
         _running_job = job_id
         _jobs[job_id] = {"status": "running", "skill": skill, "model": model,
