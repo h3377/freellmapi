@@ -1,4 +1,5 @@
 import importlib
+import json
 import os
 import stat
 import sys
@@ -45,6 +46,17 @@ def cc(tmp_path, monkeypatch):
     (home / "skills" / "plain" / "SKILL.md").write_text("# Plain\nFirst line here\n", encoding="utf-8")
     (home / "skills" / "no-skill-md").mkdir()
     (home / "MASTERMIND_STATUS.md").write_text(STATUS, encoding="utf-8")
+    rdir = home / "routines"
+    rdir.mkdir()
+    good = {"name": "daily", "skill": "secret-checker", "model": "haiku", "effort": "low",
+            "task": "scan SECRET-TASK-TEXT", "schedule": "Daily 08:00", "enabled": True}
+    (rdir / "daily.json").write_text(json.dumps(good), encoding="utf-8")
+    (rdir / "off.json").write_text(json.dumps({**good, "name": "off", "enabled": False}), encoding="utf-8")
+    (rdir / "badmodel.json").write_text(json.dumps({**good, "name": "badmodel", "model": "gpt"}), encoding="utf-8")
+    (rdir / "badskill.json").write_text(json.dumps({**good, "name": "badskill", "skill": "nope"}), encoding="utf-8")
+    (rdir / "broken.json").write_text("{not json", encoding="utf-8")
+    (rdir / "big.json").write_text(" " * 20000, encoding="utf-8")
+    (rdir / "link.json").symlink_to(rdir / "daily.json")
     stub = tmp_path / "claude_stub"
     stub.write_text(STUB.format(py=sys.executable), encoding="utf-8")
     stub.chmod(stub.stat().st_mode | stat.S_IEXEC)
@@ -162,3 +174,46 @@ def test_bad_job_id(cc):
     _, client, _ = cc
     assert client.get("/api/jobs/..%2Fetc").status_code in (400, 404)
     assert client.get("/api/jobs/" + "0" * 32).status_code == 404
+
+
+def test_routines_list(cc):
+    _, client, _ = cc
+    rs = {r["file"]: r for r in client.get("/api/routines").json()["routines"]}
+    assert rs["daily.json"]["error"] is None and rs["daily.json"]["schedule"] == "Daily 08:00"
+    assert rs["daily.json"]["last_run"] is None
+    assert "task" not in rs["daily.json"]
+    assert rs["off.json"]["enabled"] is False
+    assert rs["badmodel.json"]["error"] == "bad model"
+    assert rs["badskill.json"]["error"] == "unknown skill"
+    assert rs["broken.json"]["error"]
+    assert rs["big.json"]["error"] == "file too large"
+    assert rs["link.json"]["error"] == "not a regular file"
+
+
+def test_routine_run_and_last_run(cc):
+    server, client, _ = cc
+    r = client.post("/api/routines/run", json={"name": "daily"})
+    assert r.status_code == 200
+    job = wait_job(client, r.json()["job_id"])
+    assert job["status"] == "done"
+    out = job["output"]
+    assert "SECRET-TASK-TEXT" in out and "'Read', 'Grep'" in out and "'Edit'" not in out and "'haiku'" in out
+    audit = server.AUDIT_LOG.read_text()
+    assert "routine=daily" in audit and "SECRET-TASK-TEXT" not in audit
+    daily = next(x for x in client.get("/api/routines").json()["routines"] if x["name"] == "daily")
+    assert daily["last_run"]["status"] == "done" and daily["last_run"]["exit_code"] == "0"
+
+
+def test_routine_run_rejections(cc):
+    _, client, _ = cc
+    for name in ("off", "badmodel", "badskill", "missing", "../daily", "daily.json"):
+        assert client.post("/api/routines/run", json={"name": name}).status_code == 400, name
+
+
+def test_routine_run_busy_and_guards(cc):
+    _, client, _ = cc
+    first = run(client, task="SLEEP")
+    assert client.post("/api/routines/run", json={"name": "daily"}).status_code == 409
+    wait_job(client, first.json()["job_id"])
+    assert client.get("/api/routines", headers={"X-Token": "bad"}).status_code == 401
+    assert client.post("/api/routines/run", json={"name": "daily"}, headers={"Host": "evil"}).status_code == 403

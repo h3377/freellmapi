@@ -35,6 +35,7 @@ STATUS_FILE = CC_HOME / "MASTERMIND_STATUS.md"
 MASTERMIND_PS1 = CC_HOME / "Mastermind.ps1"
 RUNS_DIR = APP_DIR / "runs"
 AUDIT_LOG = RUNS_DIR / "audit.log"
+ROUTINES_DIR = CC_HOME / "routines"
 
 PORT = int(os.environ.get("CC_PORT", "5500"))
 CLAUDE_BIN = os.environ.get("CC_CLAUDE", "claude")
@@ -49,6 +50,10 @@ RERUN_TIMEOUT_S = 120
 MAX_SKILL_FILE_BYTES = 64 * 1024
 MAX_STATUS_FILE_BYTES = 512 * 1024
 MAX_TURNS = 8
+MAX_ROUTINE_FILES = 100
+MAX_ROUTINE_BYTES = 16 * 1024
+AUDIT_TAIL_BYTES = 500 * 1024
+ROUTINE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 _.-]{0,63}$")
 READ_ONLY_TOOLS = ["Read", "Grep"]
 WRITE_TOOLS = ["Read", "Grep", "Edit", "Bash"]
 
@@ -86,10 +91,13 @@ def _read_capped(path: Path, limit: int) -> str:
     return raw.decode("utf-8", errors="replace").lstrip("\ufeff").replace("\r\n", "\n")
 
 
-def _audit(skill: str, model: str, exit_code: int | str) -> None:
+def _audit(skill: str, model: str, exit_code: int | str, routine: str = "") -> None:
     RUNS_DIR.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now(timezone.utc).isoformat(timespec="seconds")
-    line = f"{stamp}\tskill={skill}\tmodel={model}\texit={exit_code}\n"
+    line = f"{stamp}\tskill={skill}\tmodel={model}\texit={exit_code}"
+    if routine:
+        line += f"\troutine={routine}"
+    line += "\n"
     with AUDIT_LOG.open("a", encoding="utf-8", newline="\n") as fh:
         fh.write(line)
 
@@ -158,8 +166,77 @@ def scan_skills() -> list[dict[str, str]]:
     return skills
 
 
+def last_run_for(name: str) -> dict[str, Any] | None:
+    """Most recent audit entry for a routine (tail of the log only)."""
+    if not AUDIT_LOG.is_file():
+        return None
+    with AUDIT_LOG.open("rb") as fh:
+        fh.seek(0, os.SEEK_END)
+        size = fh.tell()
+        fh.seek(max(size - AUDIT_TAIL_BYTES, 0))
+        tail = fh.read().decode("utf-8", errors="replace")
+    found = None
+    for line in tail.split("\n"):
+        parts = line.split("\t")
+        if len(parts) >= 5 and parts[4] == f"routine={name}":
+            found = {"time": parts[0], "exit_code": parts[3].removeprefix("exit=")}
+    if found:
+        found["status"] = "done" if found["exit_code"] == "0" else "failed"
+    return found
+
+
+def scan_routines() -> list[dict[str, Any]]:
+    """Validate routines/*.json; bad files come back with an `error`, never raise."""
+    import json
+
+    out: list[dict[str, Any]] = []
+    if not ROUTINES_DIR.is_dir():
+        return out
+    skill_names = {s["name"] for s in scan_skills()}
+    seen: set[str] = set()
+    files = sorted(ROUTINES_DIR.glob("*.json"), key=lambda p: p.name.lower())[:MAX_ROUTINE_FILES]
+    for path in files:
+        entry: dict[str, Any] = {"file": path.name, "name": path.stem[:64], "error": None}
+        try:
+            if path.is_symlink() or not path.is_file():
+                raise ValueError("not a regular file")
+            if path.stat().st_size > MAX_ROUTINE_BYTES:
+                raise ValueError("file too large")
+            data = json.loads(_read_capped(path, MAX_ROUTINE_BYTES))
+            if not isinstance(data, dict):
+                raise ValueError("must be a JSON object")
+            name = data.get("name")
+            if not isinstance(name, str) or not ROUTINE_NAME_RE.match(name):
+                raise ValueError("bad name")
+            entry["name"] = name
+            if name in seen:
+                raise ValueError("duplicate name")
+            seen.add(name)
+            skill, model, effort = data.get("skill"), data.get("model"), data.get("effort")
+            task, schedule = data.get("task", ""), data.get("schedule", "")
+            if skill not in skill_names:
+                raise ValueError("unknown skill")
+            if model not in MODELS:
+                raise ValueError("bad model")
+            if effort not in EFFORTS:
+                raise ValueError("bad effort")
+            if not isinstance(task, str) or len(task) > MAX_TASK_CHARS or "\x00" in task:
+                raise ValueError("bad task")
+            if not isinstance(schedule, str) or len(schedule) > 80:
+                raise ValueError("bad schedule")
+            enabled = data.get("enabled", True)
+            if not isinstance(enabled, bool):
+                raise ValueError("bad enabled")
+            entry.update(skill=skill, model=model, effort=effort, task=task,
+                         schedule=schedule, enabled=enabled)
+        except (ValueError, OSError) as exc:  # json.JSONDecodeError is a ValueError
+            entry["error"] = str(exc)[:120]
+        out.append(entry)
+    return out
+
+
 # --------------------------------------------------------------------------- jobs
-def _run_claude(job_id: str, skill: str, model: str, effort: str, prompt: str, tools: list[str]) -> None:
+def _run_claude(job_id: str, skill: str, model: str, effort: str, prompt: str, tools: list[str], routine: str = "") -> None:
     global _running_job
     exe = shutil.which(CLAUDE_BIN) or CLAUDE_BIN
     argv = [
@@ -215,7 +292,7 @@ def _run_claude(job_id: str, skill: str, model: str, effort: str, prompt: str, t
         (RUNS_DIR / f"{job_id}.md").write_text(text, encoding="utf-8", newline="\n")
     except OSError:
         pass
-    _audit(skill, model, exit_code)
+    _audit(skill, model, exit_code, routine)
     with _jobs_lock:
         _jobs[job_id].update(status=status, exit_code=exit_code, output=text, finished=time.time())
         _running_job = None
@@ -276,9 +353,31 @@ async def api_skills() -> dict[str, Any]:
     return {"skills": scan_skills()}
 
 
+def _build_prompt(skill: str, effort: str, task: str) -> str:
+    return (
+        f"Use the skill named '{skill}' (see skills/{skill}/SKILL.md). "
+        f"Reasoning effort: {effort}.\nTask:\n{task.strip() or '(no extra task text)'}"
+    )
+
+
+def _start_job(skill: str, model: str, effort: str, task: str, tools: list[str], routine: str = "") -> str:
+    global _running_job
+    prompt = _build_prompt(skill, effort, task)
+    job_id = uuid.uuid4().hex
+    with _jobs_lock:
+        if _running_job is not None:
+            raise HTTPException(409, "another job is running")
+        _running_job = job_id
+        _jobs[job_id] = {"status": "running", "skill": skill, "model": model,
+                         "started": time.time(), "output": "", "exit_code": None}
+    threading.Thread(
+        target=_run_claude, args=(job_id, skill, model, effort, prompt, tools, routine), daemon=True
+    ).start()
+    return job_id
+
+
 @app.post("/api/skills/run")
 async def api_skills_run(req: RunRequest) -> dict[str, Any]:
-    global _running_job
     if req.skill not in {s["name"] for s in scan_skills()}:
         raise HTTPException(400, "unknown skill")
     if req.model not in MODELS:
@@ -290,20 +389,31 @@ async def api_skills_run(req: RunRequest) -> dict[str, Any]:
     if req.allow_write and not req.confirm_write:
         raise HTTPException(400, "write access needs explicit confirmation")
     tools = WRITE_TOOLS if req.allow_write else READ_ONLY_TOOLS
-    prompt = (
-        f"Use the skill named '{req.skill}' (see skills/{req.skill}/SKILL.md). "
-        f"Reasoning effort: {req.effort}.\nTask:\n{req.task.strip() or '(no extra task text)'}"
-    )
-    job_id = uuid.uuid4().hex
-    with _jobs_lock:
-        if _running_job is not None:
-            raise HTTPException(409, "another job is running")
-        _running_job = job_id
-        _jobs[job_id] = {"status": "running", "skill": req.skill, "model": req.model,
-                         "started": time.time(), "output": "", "exit_code": None}
-    threading.Thread(
-        target=_run_claude, args=(job_id, req.skill, req.model, req.effort, prompt, tools), daemon=True
-    ).start()
+    return {"job_id": _start_job(req.skill, req.model, req.effort, req.task, tools)}
+
+
+class RoutineRunRequest(BaseModel):
+    name: str = Field(max_length=64)
+
+
+@app.get("/api/routines")
+async def api_routines() -> dict[str, Any]:
+    routines = scan_routines()
+    for r in routines:
+        r.pop("task", None)  # task text stays server-side
+        r["last_run"] = None if r["error"] else last_run_for(r["name"])
+    return {"routines": routines}
+
+
+@app.post("/api/routines/run")
+async def api_routines_run(req: RoutineRunRequest) -> dict[str, Any]:
+    match = next((r for r in scan_routines() if r["name"] == req.name and not r["error"]), None)
+    if match is None:
+        raise HTTPException(400, "unknown or invalid routine")
+    if not match["enabled"]:
+        raise HTTPException(400, "routine is disabled")
+    job_id = _start_job(match["skill"], match["model"], match["effort"], match["task"],
+                        READ_ONLY_TOOLS, routine=match["name"])
     return {"job_id": job_id}
 
 

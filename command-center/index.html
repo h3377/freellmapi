@@ -32,6 +32,9 @@ select,textarea{background:var(--bg);color:var(--text);border:1px solid var(--li
 textarea{width:100%;margin:8px 0;resize:vertical;min-height:54px}
 label.warn{color:var(--amber);font-size:13px;display:flex;gap:6px;align-items:center;margin:4px 0}
 pre{background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:10px;margin:8px 0 0;white-space:pre-wrap;word-break:break-word;max-height:360px;overflow:auto;font-size:13px}
+.routine{background:var(--panel2);border:1px solid var(--line);border-radius:10px;padding:10px 12px;margin-bottom:10px}
+.routine .meta{color:var(--mute);font-size:13px;margin:2px 0 6px}
+.pill.off{color:var(--amber)}
 .msg{color:var(--mute);font-size:13px;margin-top:6px}.msg.err{color:var(--red)}
 </style>
 </head>
@@ -52,6 +55,11 @@ pre{background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:
     <h2>Skills Deck <small>مهارات</small></h2>
     <div class="msg" id="skills-msg"></div>
     <div id="skills"></div>
+  </section>
+  <section class="card" id="routines-card">
+    <h2>Routines <small>الروتينات</small></h2>
+    <div class="msg" id="routines-msg"></div>
+    <div id="routines"></div>
   </section>
 </main>
 <script nonce="__NONCE__">
@@ -147,7 +155,49 @@ async function loadSkills() {
   } catch (e) { msg.className = "msg err"; msg.textContent = e.message; }
 }
 
-loadStatus(); loadSkills();
+function routineCard(r) {
+  const head = el("div", { class: "row" }, el("b", { text: r.name }));
+  if (r.error) {
+    return el("div", { class: "routine" }, head, el("div", { class: "msg err", text: r.file + ": " + r.error }));
+  }
+  head.append(el("span", { class: "pill " + (r.enabled ? "ok" : "off"), text: r.enabled ? "enabled" : "disabled" }));
+  if (r.last_run) {
+    head.append(el("span", { class: "pill " + (r.last_run.status === "done" ? "ok" : "bad"), text: "last: " + r.last_run.status }));
+  }
+  const meta = el("div", { class: "meta", text: [r.skill, r.model, r.effort, r.schedule].filter(Boolean).join(" · ") });
+  const run = el("button", { text: "Run now · تشغيل الآن", disabled: !r.enabled });
+  const status = el("div", { class: "msg" });
+  const out = el("pre", { hidden: true });
+  run.addEventListener("click", async () => {
+    run.disabled = true; out.hidden = true; status.className = "msg"; status.textContent = "Starting…";
+    try {
+      const { job_id } = await api("/api/routines/run", { method: "POST", body: JSON.stringify({ name: r.name }) });
+      for (;;) {
+        await new Promise((x) => setTimeout(x, 1500));
+        const job = await api("/api/jobs/" + job_id);
+        status.textContent = job.status;
+        if (job.status !== "running") {
+          out.textContent = job.output; out.hidden = false;
+          if (job.status !== "done") status.className = "msg err";
+          break;
+        }
+      }
+    } catch (e) { status.className = "msg err"; status.textContent = e.message; }
+    finally { run.disabled = !r.enabled; }
+  });
+  return el("div", { class: "routine" }, head, meta, run, status, out);
+}
+
+async function loadRoutines() {
+  const msg = $("routines-msg"); const box = $("routines"); box.replaceChildren();
+  try {
+    const { routines } = await api("/api/routines");
+    if (!routines.length) msg.textContent = "No routines found · لا توجد روتينات";
+    for (const r of routines) box.append(routineCard(r));
+  } catch (e) { msg.className = "msg err"; msg.textContent = e.message; }
+}
+
+loadStatus(); loadSkills(); loadRoutines();
 </script>
 </body>
 </html>

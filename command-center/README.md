@@ -14,3 +14,8 @@ Env: `CC_HOME` (parent folder), `CC_PORT`, `CC_CLAUDE` (path to claude), `CC_POW
 Skill runs are read-only (`Read Grep`) unless you tick *Allow Edit/Bash* and confirm. Output goes to `runs\<id>.md`, audit line to `runs\audit.log`.
 Effort is passed to Claude as a hint inside the prompt (not a CLI flag).
 Tests: `pip install pytest httpx && pytest tests`
+
+## Routines
+Put `routines\<name>.json` beside `skills\`:
+`{"name":"daily","skill":"secret-checker","model":"haiku","effort":"low","task":"...","schedule":"Daily 08:00","enabled":true}`
+The card lists them with the last run and a **Run now** button (read-only tools only). It does not schedule anything; `schedule` is display text. Invalid files show as an error row.
