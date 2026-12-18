@@ -18,6 +18,16 @@ const FAMILY_ORDER: { key: ClaudeFamily; labelKey: string }[] = [
   { key: 'haiku', labelKey: 'keys.familyHaiku' },
 ]
 
+// Capability tiers the server resolves over a whole pool instead of one model
+// (services/anthropic-map.ts TIER_SELECTORS). Labels name the size_label tiers
+// they route over; size labels are shown untranslated elsewhere too.
+const TIER_OPTIONS: { value: string; label: string }[] = [
+  { value: 'tier:pro', label: 'Tier · Frontier models (tier:pro)' },
+  { value: 'tier:mid', label: 'Tier · Large models (tier:mid)' },
+  { value: 'tier:normal', label: 'Tier · Medium + Small models (tier:normal)' },
+]
+const isTier = (v: string) => TIER_OPTIONS.some(o => o.value === v)
+
 // Claude (Anthropic) model mapping: point a Claude / Anthropic SDK client at
 // this server and decide how its built-in model names route into the free pool.
 export function AnthropicSection() {
@@ -82,8 +92,11 @@ export function AnthropicSection() {
               <SelectTrigger className="w-[320px] max-w-full"><SelectValue /></SelectTrigger>
               <SelectContent>
                 <SelectItem value="auto">{t('keys.anthropicAuto')}</SelectItem>
+                {TIER_OPTIONS.map(o => (
+                  <SelectItem key={o.value} value={o.value}>{o.label}</SelectItem>
+                ))}
                 {/* Keep a currently-pinned-but-now-disabled model selectable. */}
-                {draft?.[key] && draft[key] !== 'auto' && !modelOptions.some(m => m.modelId === draft[key]) && (
+                {draft?.[key] && draft[key] !== 'auto' && !isTier(draft[key]) && !modelOptions.some(m => m.modelId === draft[key]) && (
                   <SelectItem value={draft[key]}>{draft[key]}</SelectItem>
                 )}
                 {modelOptions.map(m => (
