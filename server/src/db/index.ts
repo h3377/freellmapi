@@ -4,6 +4,7 @@ import path from 'path';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'url';
 import { runMigrationsSync } from './migrate/runner.js';
+import { applyModelPricing } from './model-pricing.js';
 import { initEncryptionKey, isEncryptionKeyInitialized, probeStoredSecrets } from '../lib/crypto.js';
 import { restrictAllToOwner, restrictDirToOwner } from '../lib/file-permissions.js';
 import { nodeSqliteFactory } from './node-sqlite.js';
@@ -28,17 +29,33 @@ export function getDefaultDbPath(): string {
   return process.env.FREEAPI_DB_PATH?.trim() || DB_PATH;
 }
 
-/** Default factory: opens a better-sqlite3 connection at the given path. */
-function betterSqliteFactory(resolvedPath: string): Db {
-  let BetterSqlite: new (path: string) => unknown;
+/**
+ * better-sqlite3's constructor. It is an optional dependency, so npm install
+ * finishes without it when its native build fails. Its native addon loads later,
+ * when the first connection opens, so an addon error is not handled here.
+ */
+export function loadBetterSqlite(
+  load: () => unknown = () => runtimeRequire('better-sqlite3'),
+): new (path: string) => unknown {
   try {
-    BetterSqlite = runtimeRequire('better-sqlite3') as new (path: string) => unknown;
+    return load() as new (path: string) => unknown;
   } catch (cause) {
+    const error = cause as NodeJS.ErrnoException;
+    const missing = error?.code === 'MODULE_NOT_FOUND'
+      && String(error.message).startsWith("Cannot find module 'better-sqlite3'");
     throw new Error(
-      'better-sqlite3 is not installed. Reinstall dependencies, or use Node.js 22.13+ on Android/Termux.',
+      missing
+        ? 'better-sqlite3 is not installed. It is an optional dependency, so npm install skips it '
+          + 'when its native build fails, for example on a Node.js version with no prebuilt binary.'
+        : `better-sqlite3 could not be loaded: ${error instanceof Error ? error.message : String(cause)}`,
       { cause },
     );
   }
+}
+
+/** Default factory: opens a better-sqlite3 connection at the given path. */
+function betterSqliteFactory(resolvedPath: string): Db {
+  const BetterSqlite = loadBetterSqlite();
   return new BetterSqlite(resolvedPath) as Db;
 }
 
@@ -229,6 +246,13 @@ export function initDb(
       process.exit(1);
     }
   }
+
+  // Re-apply the paid-equivalent price map (analytics "Est. savings") on every
+  // boot, so a release that changes the map reaches existing installs. The
+  // legacy baseline migration applies it once; without this, later map changes
+  // never landed (#2243). It only writes rows the map lists, and nothing else
+  // writes these columns (no dashboard edit, no catalog-sync field).
+  applyModelPricing(db);
 
   if (!isEncryptionKeyInitialized()) initEncryptionKey(db);
   // Recorded once; later boots keep the first answer. Read by

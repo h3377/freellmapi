@@ -20,13 +20,16 @@ import { resolveTaskType } from '../lib/task-type.js';
 import { repairToolArguments, toolSchemaMap } from '../lib/tool-args.js';
 import { invalidToolArgumentsError, invalidToolCallReasons, isToolArgumentValidationEnabled } from '../lib/tool-validate.js';
 import { rescueInlineToolCalls, startsWithDialectMarker, couldBecomeDialectMarker, containsDialectMarker, startsWithJsonToolCallShape, couldBecomeJsonToolCallShape, indexOfDialectMarker, partialDialectMarkerTail } from '../lib/tool-call-rescue.js';
+import { ToolCallAccumulator, type ToolCallAcc } from '../lib/tool-call-accumulator.js';
 import { sanitizeProviderErrorMessage } from '../lib/error-redaction.js';
 import { convertDocumentBlock, documentRejectionMessage } from '../lib/anthropic-documents.js';
 import { isClientAbortError, newClientAbortError, newHedgeAbortError, isUpstreamClassificationOutput } from '../lib/error-classify.js';
 import { logRequest } from '../lib/request-log.js';
 import { extractApiToken, getStickyModel, setStickyModel, providerSafeStop, sessionIdentityMessages } from './proxy.js';
 import { runFallbackLoop, newFallbackState, fallbackRoutingTokens, recordUpstreamSuccess, type ExhaustionBody, setFallbackHeaders, setExhaustionHeaders, type AttemptRecord, type FallbackState, REASONING_HOLD_MAX_MS } from '../lib/fallback-loop.js';
-import { routedViaValue } from '../lib/header-value.js';
+import { routedViaValue, safeHeaderValue } from '../lib/header-value.js';
+import { isFusionModel, runFusion, fusionConfigSchema, FusionError, FUSION_MODEL_ID, type FusionConfig } from '../services/fusion.js';
+import type { CompletionOptions } from '../providers/base.js';
 import { startStreamKeepalive, streamKeepaliveMs } from '../lib/stream-keepalive.js';
 import { applyTokenBudget, tokenBudgetMessage } from '../lib/guardrails.js';
 import { resolveAnthropicModel, classifyClaudeFamily, claudeFamilyDiscoveryEntries } from '../services/anthropic-map.js';
@@ -136,6 +139,9 @@ const messagesSchema = z.object({
     type: z.string().optional(),
     budget_tokens: z.number().int().optional(),
   }).passthrough().nullable().optional(),
+  // Fusion config, same field as /v1/chat/completions. Only read when `model`
+  // is the virtual "fusion" id (#2305). See services/fusion.ts.
+  fusion: fusionConfigSchema.optional(),
 }).passthrough();
 
 type AnthropicRequest = z.infer<typeof messagesSchema>;
@@ -250,7 +256,13 @@ function withSafeguardResults(value: unknown): { safeguard_results?: unknown } {
 }
 
 function sendError(res: Response, status: number, errorType: string, message: string): void {
-  res.status(status).json({ type: 'error', error: { type: errorType, message } });
+  const payload = { type: 'error', error: { type: errorType, message } };
+  if (res.headersSent) {
+    try { writeSse(res, 'error', payload); } catch { /* socket gone */ }
+    try { if (!res.writableEnded) res.end(); } catch { /* socket gone */ }
+    return;
+  }
+  res.status(status).json(payload);
 }
 
 // The shared exhaustion body's `type` strings are chosen to be valid on the
@@ -272,19 +284,27 @@ function anthropicErrorType(body: ExhaustionBody): string {
 // type/message and stamping the matching Retry-After header. Extra keys on the
 // error object are ignored by Anthropic SDKs, so this stays wire-compatible.
 function sendExhaustion(res: Response, body: ExhaustionBody): void {
-  setExhaustionHeaders(res, body);
-  res.status(body.status).json({
+  const payload = {
     type: 'error',
     error: {
       type: anthropicErrorType(body),
       message: body.message,
       ...(body.code ? { code: body.code } : {}),
       ...(body.retryAtMs != null ? { retryAtMs: body.retryAtMs } : {}),
+      ...(body.pausedKeyCount != null ? { pausedKeyCount: body.pausedKeyCount } : {}),
+      ...(body.allReturnSameMinute != null ? { allReturnSameMinute: body.allReturnSameMinute } : {}),
       // Same additive block-cause fields the OpenAI-shaped surfaces carry.
       ...(body.cause ? { cause: body.cause } : {}),
       ...(body.causeDetail ? { cause_detail: body.causeDetail } : {}),
     },
-  });
+  };
+  if (res.headersSent) {
+    try { writeSse(res, 'error', payload); } catch { /* socket gone */ }
+    try { if (!res.writableEnded) res.end(); } catch { /* socket gone */ }
+    return;
+  }
+  setExhaustionHeaders(res, body);
+  res.status(body.status).json(payload);
 }
 
 function newMessageId(): string {
@@ -715,6 +735,25 @@ export async function handleMessages(req: Request, res: Response): Promise<void>
   const outputReserve = routingReserveTokens(max_tokens);
   const estimatedTotal = estimatedInputTokens + imageCount * IMAGE_TOKEN_ESTIMATE + outputReserve;
 
+  // Fusion (#2305): the virtual "fusion" id is not a catalog row, so it must be
+  // taken here, before model resolution 404s it. The panel and judge run in
+  // services/fusion.ts exactly as for /v1/chat/completions; this surface only
+  // translates the result into the Anthropic shape.
+  if (isFusionModel(routedModel)) {
+    await serveFusionMessages(res, {
+      messages,
+      options: completionOptions,
+      config: body.fusion ?? {},
+      estimatedTotal,
+      estimatedInputTokens,
+      hasImage,
+      stream: stream === true,
+      tools,
+      anthropicCompat,
+    });
+    return;
+  }
+
   // Resolve the model through the operator's Claude-family map (opus/sonnet/
   // haiku/default → auto | a pinned catalog model). A concrete catalog id pins
   // directly. `pinned` drives the analytics requested-model label.
@@ -855,13 +894,44 @@ export async function handleMessages(req: Request, res: Response): Promise<void>
   // `let`: abortInFlight aborts only the in-flight attempt and replaces the
   // controller, so a silent-window failover gets a fresh signal (#1960).
   let hedgeAbort = new AbortController();
+  let stopKeepalive = () => {};
   res.on('close', () => {
+    stopKeepalive();
     if (!res.writableEnded) {
       clientGone = true;
       clientAbort.abort(newClientAbortError());
     }
   });
 
+  // Request-scoped pre-content SSE keep-alive (#1642, #2217): started BEFORE
+  // decision routing so slow pre-routing waits are covered too. Flushes early
+  // 200 SSE headers and emits Anthropic's native `ping` event until
+  // `message_start` commits, without blocking failover before content starts.
+  let requestSettled = false;
+  let contentCommitted = false;
+  let sseHeadersFlushed = false;
+  const flushEarlySseHeaders = () => {
+    if (sseHeadersFlushed || res.headersSent) {
+      sseHeadersFlushed = true;
+      return;
+    }
+    res.setHeader('Content-Type', 'text/event-stream');
+    res.setHeader('Cache-Control', 'no-cache');
+    res.setHeader('Connection', 'keep-alive');
+    sseHeadersFlushed = true;
+  };
+  if (stream) {
+    stopKeepalive = startStreamKeepalive(
+      streamKeepaliveMs(),
+      () => requestSettled || contentCommitted || clientGone || res.writableEnded || res.destroyed,
+      () => {
+        flushEarlySseHeaders();
+        writeSse(res, 'ping', { type: 'ping' });
+      },
+    );
+  }
+
+  try {
   // Decision routing (#1354): with the 'decision' strategy on, a decision
   // model picks which preset (Smartest / Fastest / Balanced / Most reliable)
   // this turn routes with. Skipped when the client pinned a model or the
@@ -885,7 +955,7 @@ export async function handleMessages(req: Request, res: Response): Promise<void>
       // size latched onto state so the existing size gates in router.ts skip
       // low-TPM / small-context models on retry.
       const routingTotal = fallbackRoutingTokens(state, estimatedTotal, outputReserve);
-      return routeRequest(routingTotal, state.skipKeys.size > 0 ? state.skipKeys : undefined, preferredModel, hasImage, wantsTools, state.skipModels.size > 0 ? state.skipModels : undefined, groupChain ?? resolvedChain?.chain, false, state.skipPlatforms.size > 0 ? state.skipPlatforms : undefined, outputReserve, taskType, resolvedChain?.strategyOverride);
+      return routeRequest(routingTotal, state.skipKeys.size > 0 ? state.skipKeys : undefined, preferredModel, hasImage, wantsTools, state.skipModels.size > 0 ? state.skipModels : undefined, groupChain ?? resolvedChain?.chain, false, state.skipPlatforms.size > 0 ? state.skipPlatforms : undefined, outputReserve, taskType, resolvedChain?.strategyOverride, pinnedModelId);
     },
     dispatch: async (route, attempt, dispatchCtx) => {
       const contextBudget = routeOutputBudget(route, estimatedInputTokens);
@@ -894,8 +964,9 @@ export async function handleMessages(req: Request, res: Response): Promise<void>
       if (stream) {
         try {
           await streamCompletion(res, route, messages, routeOptions, {
-            start, attempt, attemptLog, clientGone: () => clientGone, requestedModel, estimatedInputTokens, tools, pinnedModelId,
+            start, attempt, attemptLog, clientGone: () => clientGone, estimatedInputTokens, tools, pinnedModelId,
             sessionId, sessionMessages, pinned: resolved.pinned, stickyScope, strategyKey, disarmHedge: dispatchCtx.disarmHedge, state, clientMaxTokens,
+            onCommit: () => { contentCommitted = true; stopKeepalive(); },
           });
           return 'done';
         } catch (err: any) {
@@ -983,7 +1054,7 @@ export async function handleMessages(req: Request, res: Response): Promise<void>
         id: newMessageId(),
         type: 'message',
         role: 'assistant',
-        model: requestedModel,
+        model: route.modelId,
         content: toAnthropicContent(respMsg),
         stop_reason: mapStopReason(result.choices?.[0]?.finish_reason ?? null, respToolCalls.length > 0),
         stop_sequence: null,
@@ -1016,6 +1087,201 @@ export async function handleMessages(req: Request, res: Response): Promise<void>
       sendExhaustion(res, exhaustion);
     },
   });
+  } catch (err: any) {
+    if (stream && (sseHeadersFlushed || res.headersSent) && !res.writableEnded && !clientGone) {
+      console.error('[Anthropic] Unexpected error after SSE headers flushed:', err);
+      const message = (process.env.NODE_ENV ?? 'development') === 'production'
+        ? 'Internal server error'
+        : sanitizeProviderErrorMessage(err?.message ?? 'Internal server error');
+      try { writeSse(res, 'error', { type: 'error', error: { type: 'api_error', message } }); } catch { /* socket gone */ }
+      try { if (!res.writableEnded) res.end(); } catch { /* socket gone */ }
+      return;
+    }
+    throw err;
+  } finally {
+    requestSettled = true;
+    stopKeepalive();
+  }
+}
+
+// FusionError status → Anthropic error type, same buckets the chat route uses.
+function fusionErrorType(status: number): string {
+  if (status === 429) return 'rate_limit_error';
+  if (status === 413) return 'request_too_large';
+  if (status >= 500) return 'api_error';
+  return 'invalid_request_error';
+}
+
+// Serve model "fusion" on /v1/messages (#2305). runFusion does all the work
+// (panel, judge, cooldowns, request log), as on /v1/chat/completions; this
+// renders its chat-shaped result as an Anthropic message or SSE stream.
+async function serveFusionMessages(res: Response, params: {
+  messages: ChatMessage[];
+  options: CompletionOptions;
+  config: FusionConfig;
+  estimatedTotal: number;
+  estimatedInputTokens: number;
+  hasImage: boolean;
+  stream: boolean;
+  tools?: ChatToolDefinition[];
+  anthropicCompat: AnthropicCompatMetadata;
+}): Promise<void> {
+  const { stream, estimatedInputTokens } = params;
+  let clientGone = false;
+  const clientAbort = new AbortController();
+  let settled = false;
+  let messageStarted = false;
+  let stopKeepalive = () => {};
+  res.on('close', () => {
+    stopKeepalive();
+    if (!res.writableEnded) {
+      clientGone = true;
+      clientAbort.abort(newClientAbortError());
+    }
+  });
+
+  const messageId = newMessageId();
+  const startSse = () => {
+    if (res.headersSent) return;
+    res.setHeader('Content-Type', 'text/event-stream');
+    res.setHeader('Cache-Control', 'no-cache');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Routed-Via', FUSION_MODEL_ID);
+  };
+  const ensureMessageStart = () => {
+    if (messageStarted) return;
+    startSse();
+    stopKeepalive();
+    writeSse(res, 'message_start', {
+      type: 'message_start',
+      message: {
+        id: messageId, type: 'message', role: 'assistant', model: FUSION_MODEL_ID,
+        content: [], stop_reason: null, stop_sequence: null,
+        usage: { input_tokens: estimatedInputTokens, output_tokens: 0 },
+      },
+    });
+    messageStarted = true;
+  };
+  // The panel runs before the first token; Anthropic `ping` events keep the
+  // client's idle timer alive meanwhile, as on the normal streaming path.
+  if (stream) {
+    stopKeepalive = startStreamKeepalive(
+      streamKeepaliveMs(),
+      () => settled || messageStarted || clientGone || res.writableEnded || res.destroyed,
+      () => { startSse(); writeSse(res, 'ping', { type: 'ping' }); },
+    );
+  }
+
+  // The judge's synthesis streams live as one text block.
+  let textBlockOpen = false;
+  let streamedChars = 0;
+  const onJudgeDelta = (delta: string) => {
+    if (clientGone || delta.length === 0) return;
+    ensureMessageStart();
+    if (!textBlockOpen) {
+      writeSse(res, 'content_block_start', { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } });
+      textBlockOpen = true;
+    }
+    writeSse(res, 'content_block_delta', { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: delta } });
+    streamedChars += delta.length;
+  };
+
+  try {
+    const { response, routedVia } = await runFusion({
+      messages: params.messages,
+      config: params.config,
+      options: { ...params.options, signal: clientAbort.signal },
+      estimatedTokens: params.estimatedTotal,
+      vision: params.hasImage,
+      ...(stream ? { hooks: { onJudgeDelta } } : {}),
+    });
+    if (clientGone) return;
+
+    const choice = response.choices?.[0];
+    const message = choice?.message;
+    const toolCalls = message?.tool_calls ?? [];
+    // Same repair as the normal path, so tool_use.input is clean JSON.
+    if (toolCalls.length > 0) {
+      const schemas = toolSchemaMap(params.tools);
+      for (const tc of toolCalls) {
+        if (tc?.function?.arguments != null) {
+          tc.function.arguments = repairToolArguments(tc.function.arguments, schemas.get(tc.function.name));
+        }
+      }
+    }
+    const stopReason = mapStopReason(choice?.finish_reason ?? null, toolCalls.length > 0);
+    const inputTokens = response.usage?.prompt_tokens ?? estimatedInputTokens;
+    const safeguards = withSafeguardResults(safeguardResultsFor(params.anthropicCompat, undefined));
+
+    if (!stream) {
+      const content = toAnthropicContent(message);
+      const anthropicResponse: AnthropicMessageResponse = {
+        id: messageId,
+        type: 'message',
+        role: 'assistant',
+        model: FUSION_MODEL_ID,
+        content,
+        stop_reason: stopReason,
+        stop_sequence: null,
+        usage: {
+          input_tokens: inputTokens,
+          output_tokens: response.usage?.completion_tokens ?? Math.ceil(contentToString(message?.content ?? '').length / 4),
+        },
+        ...safeguards,
+      };
+      res.setHeader('X-Routed-Via', safeHeaderValue(routedVia));
+      res.json(anthropicResponse);
+      return;
+    }
+
+    // Best-of, a lone survivor, a judge that fell back, or a tool call: no
+    // delta streamed, so the whole answer goes out as complete blocks now.
+    ensureMessageStart();
+    let nextIndex = textBlockOpen ? 1 : 0;
+    if (textBlockOpen) {
+      writeSse(res, 'content_block_stop', { type: 'content_block_stop', index: 0 });
+    } else {
+      for (const block of toAnthropicContent(message)) {
+        const idx = nextIndex++;
+        if (block.type === 'text') {
+          writeSse(res, 'content_block_start', { type: 'content_block_start', index: idx, content_block: { type: 'text', text: '' } });
+          writeSse(res, 'content_block_delta', { type: 'content_block_delta', index: idx, delta: { type: 'text_delta', text: block.text } });
+          streamedChars += block.text.length;
+        } else if (block.type === 'thinking') {
+          writeSse(res, 'content_block_start', { type: 'content_block_start', index: idx, content_block: { type: 'thinking', thinking: '' } });
+          writeSse(res, 'content_block_delta', { type: 'content_block_delta', index: idx, delta: { type: 'thinking_delta', thinking: block.thinking } });
+        } else {
+          const partialJson = JSON.stringify(block.input ?? {});
+          writeSse(res, 'content_block_start', { type: 'content_block_start', index: idx, content_block: { ...block, input: {} } });
+          writeSse(res, 'content_block_delta', { type: 'content_block_delta', index: idx, delta: { type: 'input_json_delta', partial_json: partialJson } });
+          streamedChars += partialJson.length;
+        }
+        writeSse(res, 'content_block_stop', { type: 'content_block_stop', index: idx });
+      }
+    }
+    writeSse(res, 'message_delta', {
+      type: 'message_delta',
+      delta: { stop_reason: stopReason, stop_sequence: null, ...safeguards },
+      usage: {
+        input_tokens: inputTokens,
+        output_tokens: response.usage?.completion_tokens ?? Math.ceil(streamedChars / 4),
+      },
+    });
+    writeSse(res, 'message_stop', { type: 'message_stop' });
+    res.end();
+  } catch (err: any) {
+    if (clientGone || isClientAbortError(err)) return;
+    if (err instanceof FusionError) {
+      // Before any SSE output this is a real HTTP status; after, sendError
+      // writes an Anthropic `error` event and ends the stream.
+      sendError(res, err.status, fusionErrorType(err.status), err.message);
+    } else {
+      sendError(res, 502, 'api_error', `fusion error: ${sanitizeProviderErrorMessage(err?.message)}`);
+    }
+  } finally {
+    settled = true;
+    stopKeepalive();
+  }
 }
 
 // Thrown by streamCompletion once the SSE response is underway, so the outer
@@ -1028,7 +1294,6 @@ interface StreamCtx {
   attempt: number;
   attemptLog: AttemptRecord[];
   clientGone: () => boolean;
-  requestedModel: string;
   estimatedInputTokens: number;
   tools?: ChatToolDefinition[];
   pinnedModelId: string | null;
@@ -1046,6 +1311,8 @@ interface StreamCtx {
   state: FallbackState;
   /** max_tokens as the client sent it; undefined when it sent none (#2163). */
   clientMaxTokens?: number;
+  /** Stop the pre-content keep-alive interval the moment message_start commits. */
+  onCommit?: () => void;
 }
 
 // Consume the provider's OpenAI-style stream and re-emit it as the Anthropic
@@ -1074,7 +1341,10 @@ async function streamCompletion(
   // message_delta.delta verbatim (#2011 moved them into `delta`).
   let upstreamSafeguardResults: unknown;
   let sawSafeguardResults = false;
-  const toolAcc = new Map<number, { id?: string; name: string; args: string; thought_signature?: string }>();
+  // #2241: ToolCallAccumulator routes each tool_call entry (missing, repeated
+  // or garbage index; several complete calls packed into one delta).
+  const toolAcc = new ToolCallAccumulator();
+  const thoughtSignatures = new Map<ToolCallAcc, string>();
 
   // Inline-dialect hold window (#231): the first text is held until it either
   // matches a tool-call dialect marker (held to the end and rescued into
@@ -1096,6 +1366,7 @@ async function streamCompletion(
 
   const ensureMessageStart = () => {
     if (messageStarted) return;
+    ctx.onCommit?.();
     sendSseHeaders();
     // Committed: the answer is on its way, so the retry budget must no longer
     // cancel this attempt (it could not fail over now anyway).
@@ -1103,7 +1374,7 @@ async function streamCompletion(
     writeSse(res, 'message_start', {
       type: 'message_start',
       message: {
-        id: newMessageId(), type: 'message', role: 'assistant', model: ctx.requestedModel,
+        id: newMessageId(), type: 'message', role: 'assistant', model: route.modelId,
         content: [], stop_reason: null, stop_sequence: null,
         usage: { input_tokens: ctx.estimatedInputTokens, output_tokens: 0 },
       },
@@ -1111,36 +1382,14 @@ async function streamCompletion(
     messageStarted = true;
   };
 
-  // Send the SSE headers once. Split out of ensureMessageStart so the
-  // #1642 keep-alive can commit the response with the protocol's own content-
-  // free `ping` event while the reasoning buffer is still filling, without
-  // sending message_start early.
-  let headersSentEarly = false;
   const sendSseHeaders = () => {
-    if (headersSentEarly) return;
+    if (res.headersSent) return;
     res.setHeader('Content-Type', 'text/event-stream');
     res.setHeader('Cache-Control', 'no-cache');
     res.setHeader('Connection', 'keep-alive');
     res.setHeader('X-Routed-Via', routedViaValue(route.platform, route.modelId));
     setFallbackHeaders(res, ctx.attempt, ctx.attemptLog);
-    headersSentEarly = true;
   };
-
-  // #1642: optional heartbeat for the silent reasoning window. The Anthropic
-  // streaming protocol carries a native ping event, so no fake frame is
-  // needed. Once it fires the attempt is committed to the wire and can no
-  // longer fail over invisibly — that is the trade STREAM_KEEPALIVE_MS opts
-  // into (off by default).
-  let streamSettled = false;
-  const keepaliveStop = startStreamKeepalive(streamKeepaliveMs(),
-    () => streamSettled,
-    () => {
-      sendSseHeaders();
-      // Bytes on the wire = the response can no longer fail over invisibly;
-      // stop the retry budget from cancelling it.
-      ctx.disarmHedge();
-      writeSse(res, 'ping', { type: 'ping' });
-    });
 
   // Reasoning output (delta.reasoning_content from providers / the <think>
   // extractor, delta.reasoning from Ollama-style upstreams) is buffered and
@@ -1224,29 +1473,12 @@ async function streamCompletion(
       if (choice.finish_reason) upstreamFinish = choice.finish_reason;
 
       for (const tc of choice.delta?.tool_calls ?? []) {
-        let idx: number = (tc as any).index;
-        if (typeof idx !== 'number') {
-          // #2117: some relays omit `index`. A new id starts a new call; no id
-          // (or the same id) continues the latest one. Merging them all into
-          // slot 0 glued parallel calls' arguments into invalid JSON.
-          const known = tc.id ? [...toolAcc.entries()].find(([, a]) => a.id === tc.id) : undefined;
-          const last = toolAcc.size > 0 ? Math.max(...toolAcc.keys()) : 0;
-          const lastId = toolAcc.get(last)?.id;
-          idx = known ? known[0] : (tc.id && lastId && lastId !== tc.id ? last + 1 : last);
-        }
-        if (!toolAcc.has(idx)) toolAcc.set(idx, { id: undefined, name: '', args: '' });
-        const acc = toolAcc.get(idx)!;
-        if (tc.id && !acc.id) acc.id = tc.id;
-        if (tc.function?.name) {
-          // #2117: some relays repeat the full name on every delta; appending
-          // turned "Write" into "WriteWrite", a tool Claude Code does not have.
-          const joined = acc.name + tc.function.name;
-          acc.name = toolNames.has(acc.name) && !toolNames.has(joined) ? acc.name : joined;
-        }
-        if (tc.function?.arguments) acc.args += tc.function.arguments;
+        // #2117: relays that omit `index` or repeat the full name on every
+        // delta are handled by the accumulator too.
+        const acc = toolAcc.add(tc);
         const thoughtSignature = (tc as any).thought_signature ?? (tc as any).thoughtSignature;
-        if (typeof thoughtSignature === 'string' && thoughtSignature.length > 0 && !acc.thought_signature) {
-          acc.thought_signature = thoughtSignature;
+        if (typeof thoughtSignature === 'string' && thoughtSignature.length > 0 && !thoughtSignatures.has(acc)) {
+          thoughtSignatures.set(acc, thoughtSignature);
         }
       }
 
@@ -1287,13 +1519,12 @@ async function streamCompletion(
     // the request schemas, drop any that still aren't valid JSON.
     const schemas = toolSchemaMap(ctx.tools);
     let synthetic = 0;
-    const completedCalls: Array<{ id: string; name: string; arguments: string; thought_signature?: string }> = [...toolAcc.entries()]
-      .sort((a, b) => a[0] - b[0])
-      .map(([, acc]) => ({
+    const completedCalls: Array<{ id: string; name: string; arguments: string; thought_signature?: string }> = toolAcc.entries()
+      .map(acc => ({
         id: acc.id && acc.id.length > 0 ? acc.id : `toolu_${crypto.randomBytes(8).toString('hex')}_${++synthetic}`,
         name: acc.name,
         arguments: repairToolArguments(acc.args || '{}', schemas.get(acc.name)),
-        ...(acc.thought_signature ? { thought_signature: acc.thought_signature } : {}),
+        ...(thoughtSignatures.has(acc) ? { thought_signature: thoughtSignatures.get(acc) } : {}),
       }))
       .filter(c => { try { JSON.parse(c.arguments); return c.name.length > 0; } catch { return false; } });
 
@@ -1429,10 +1660,10 @@ async function streamCompletion(
     // stops the ladder without benching or an error log row (the socket is
     // gone; nothing to render).
     if (isClientAbortError(err)) throw err;
-    // messageStarted = real content went out. headersSentEarly also counts: a
-    // #1642 keep-alive ping flushed the SSE headers, so this attempt is on the
-    // wire and can no longer fail over invisibly.
-    if (messageStarted || headersSentEarly) {
+    // messageStarted = real message_start went out. If only early keep-alive
+    // headers + ping events went out, throw so the outer loop can still fail
+    // over to the next provider on the same open SSE stream (#2217).
+    if (messageStarted) {
       // Real payload already reached the client — finish the SSE response
       // honestly instead of leaving Claude Code hanging, and stop the retry loop.
       writeSse(res, 'error', { type: 'error', error: { type: 'api_error', message: `Provider error (${route.displayName}): stream interrupted` } });
@@ -1440,13 +1671,8 @@ async function streamCompletion(
       logRequest(route.platform, route.modelId, route.keyId, 'error', ctx.estimatedInputTokens, outputChars, Date.now() - ctx.start, sanitizeProviderErrorMessage(err.message), null, ctx.pinnedModelId, null, 'http', failureAttributionFor(err));
       throw new StreamAlreadyStarted();
     }
-    // Headers never sent — bubble to the outer loop for failover.
+    // No message_start sent yet — bubble to the outer loop for failover.
     throw err;
-  } finally {
-    // #1642: this attempt is over whichever path it left by — the keep-alive
-    // interval must not outlive it.
-    streamSettled = true;
-    keepaliveStop();
   }
 }
 
@@ -1514,8 +1740,13 @@ anthropicRouter.get('/models', (req: Request, res: Response, next: NextFunction)
     }
   }
   const data = [
+    // `fusion` routes over the same chain as `auto`, so it is listed with it,
+    // as on the OpenAI-shaped list (#2305).
     ...(autoListed
-      ? [{ type: 'model' as const, id: 'auto', display_name: 'Auto (router picks the best available model)', created_at: MODEL_CREATED_AT }]
+      ? [
+        { type: 'model' as const, id: 'auto', display_name: 'Auto (router picks the best available model)', created_at: MODEL_CREATED_AT },
+        { type: 'model' as const, id: FUSION_MODEL_ID, display_name: 'Fusion (panel of models answer in parallel, a judge synthesizes one answer)', created_at: MODEL_CREATED_AT },
+      ]
       : []),
     // Only when something can actually serve them: advertising a Sonnet slot
     // backed by an empty pool would trade "0 models" for a model that 503s.

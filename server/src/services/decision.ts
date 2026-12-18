@@ -1,4 +1,9 @@
+import { checkSixtyDbPlan, SIXTY_DB_URL, SixtyDbError } from '../providers/sixtydb.js';
+import { nyckelCredentials } from '../providers/cloudinary-nyckel.js';
+import { reserveMonthlyCalls } from './specialist-allowance.js';
 import { getDb } from '../db/index.js';
+import { endpoints, megaRankId, parseMegaRanks } from '../providers/daily-gateways.js';
+import { isToolcallDecision } from '../lib/specialist-ids.js';
 import { BEATAPI_BASE_URL } from '../providers/beatapi.js';
 import { APINEX_BASE_URL } from '../providers/apinex.js';
 import { BLOCKRUN_BASE_URL } from '../providers/blockrun.js';
@@ -230,6 +235,14 @@ async function upstream(url: string, platform: string, init: RequestInit, signal
     FETCH_TIMEOUT_MS,
   );
   if (!res.ok) {
+    if (platform === '60db') {
+      await res.body?.cancel();
+      throw new DecisionError('60db decision failed (' + res.status + ')', res.status, undefined, parseRetryAfterMs(res.headers.get('retry-after')));
+    }
+    if (platform === 'nyckel') {
+      await res.body?.cancel();
+      throw new DecisionError('Nyckel request failed (' + res.status + ')', res.status, undefined, parseRetryAfterMs(res.headers.get('retry-after')));
+    }
     if (platform === 'silvr' || platform === 'nutrient') {
       await res.body?.cancel();
       throw new DecisionError(`${platform === 'silvr' ? 'SilvR' : 'Nutrient'} decision request failed (${res.status})`, res.status, undefined, parseRetryAfterMs(res.headers.get('retry-after')));
@@ -275,7 +288,111 @@ function cloudflareKey(key: string): { accountId: string; token: string } {
   return { accountId: key.slice(0, sep), token: key.slice(sep + 1) };
 }
 
+// The provider selects a tool. Never execute it, or invent probabilities that
+// the model did not report. Other question shapes belong to System One routes.
+function toolcallAdapter(platform: 'kilo' | 'openrouter'): Adapter {
+  return async (cred, model, body, signal) => {
+    const entries = Object.entries(body.questions);
+    if (!isToolcallDecision(platform,model) || typeof body.state !== 'string' || entries.length !== 1)
+      throw new DecisionError('Toolcall requires text and a single choice question',400);
+    const [id,q] = entries[0]!;
+    if (q.type !== 'choice' || typeof q.instructions !== 'string' || !q.criteria || typeof q.criteria !== 'object' || Array.isArray(q.criteria))
+      throw new DecisionError('Toolcall requires named choice criteria',400);
+    const options = Object.entries(q.criteria);
+    if (options.length<2 || options.length>32 || options.some(([k,v])=>!k || k.length>128 || (v!=null && typeof v!=='string')))
+      throw new DecisionError('Toolcall requires 2–32 named text choices',400);
+    const choices=options.map(([label,description],i)=>({label,name:'option_'+i,description:description ? label+': '+description : label}));
+    const tools=choices.map(c=>({type:'function',function:{name:c.name,description:c.description,parameters:{type:'object',properties:{},additionalProperties:false}}}));
+    const or=platform==='openrouter';
+    const j=await upstream(or?'https://openrouter.ai/api/v1/chat/completions':'https://api.kilo.ai/api/gateway/v1/chat/completions',platform,{
+      method:'POST',redirect:'error',headers:{'Content-Type':'application/json',...(or?{Authorization:'Bearer '+cred.key}:{})},
+      body:JSON.stringify({model,tools,tool_choice:'required',messages:[{role:'user',content:q.instructions+'\n'+body.state}],...(or?{provider:{max_price:{prompt:0,completion:0}}}:{})}),
+    },signal) as {model?:string;error?:unknown;choices?:{message?:{tool_calls?:{type?:string;function?:{name?:string;arguments?:string}}[]}}[];usage?:{cost?:number;prompt_tokens?:number;completion_tokens?:number}};
+    const calls=j.choices?.[0]?.message?.tool_calls,call=calls?.[0],selected=choices.find(c=>c.name===call?.function?.name);
+    if (j.error || ![model,model.replace(/:free$/,'')].includes(j.model??'') || (j.usage?.cost??0)!==0 || calls?.length!==1 || !selected || call?.type!=='function')
+      throw new DecisionError('Invalid zero-price tool selection',502);
+    return {answers:{[id]:{type:'choice',choice:selected.label}},usage:usageOf({input_tokens:j.usage?.prompt_tokens,output_tokens:j.usage?.completion_tokens})};
+  };
+}
 const ADAPTERS: Record<string, Adapter> = {
+  '60db': async (cred, modelId, body, signal) => {
+    if (modelId !== '60db-judge-model-v1') throw new DecisionError('Unsupported 60db decision model', 400);
+    try { await checkSixtyDbPlan(cred.key, signal); }
+    catch (e) {
+      if (e instanceof SixtyDbError) throw new DecisionError(e.message, e.status);
+      throw e;
+    }
+    const result = await upstream(SIXTY_DB_URL + '/v1/systemone', '60db', {
+      method: 'POST', redirect: 'error',
+      headers: { Authorization: 'Bearer ' + cred.key, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ model: modelId, state: body.state, questions: body.questions }),
+    }, signal);
+    return checkedDecisionResult(result, '60db', modelId, body);
+  },
+  nyckel: async (cred, modelId, body, signal) => {
+    const entries = Object.entries(body.questions);
+    const [id, q] = entries[0] ?? [];
+    const labels = ['positive', 'negative', 'neutral'];
+    if (modelId !== 'text-sentiment-analyzer' || typeof body.state !== 'string' || !body.state.trim() ||
+        entries.length !== 1 || !id || q?.type !== 'choice' || q.instructions !== 'Classify sentiment' ||
+        !q.criteria || typeof q.criteria !== 'object' || Array.isArray(q.criteria) ||
+        Object.keys(q.criteria).length !== 3 || !Object.entries(q.criteria).every(([k,v]) => labels.includes(k) && v === null)) {
+      throw new DecisionError('Nyckel accepts text and one choice: "Classify sentiment" with positive, negative and neutral set to null', 400);
+    }
+    const auth = nyckelCredentials(cred.key);
+    if (!auth) throw new DecisionError('Invalid Nyckel credential format', 401);
+    const { client_id, client_secret, functionId } = auth;
+    const token = await upstream('https://www.nyckel.com/connect/token', 'nyckel', {
+      method: 'POST', redirect: 'error',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({ client_id, client_secret, grant_type: 'client_credentials' }).toString(),
+    }, signal) as { access_token?: string };
+    if (typeof token?.access_token !== 'string' || !token.access_token) throw new DecisionError('Nyckel authentication failed', 401);
+    if (!reserveMonthlyCalls('nyckel', client_id, 1)) throw new DecisionError('Nyckel local monthly allowance exhausted', 429);
+    const result = await upstream('https://www.nyckel.com/v1/functions/' + functionId + '/invoke?capture=false', 'nyckel', {
+      method: 'POST', redirect: 'error',
+      headers: { Authorization: 'Bearer ' + token.access_token, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ data: body.state }),
+    }, signal) as { labelName?: string; confidence?: number; error?: unknown };
+    const choice = typeof result?.labelName === 'string' ? result.labelName.toLowerCase() : '';
+    const confidence = result?.confidence;
+    if (result?.error || !labels.includes(choice) || typeof confidence !== 'number' || !Number.isFinite(confidence) || confidence < 0 || confidence > 1) {
+      throw new DecisionError('Invalid Nyckel sentiment response', 502);
+    }
+    return { answers: { [id]: { type: 'choice', choice, confidence } }, usage: { input_tokens: 0, output_tokens: 0 } };
+  },
+  munito: async (cred, model, body, signal) => {
+    const entries = Object.entries(body.questions);
+    if (model !== 'perplexity-ai/pplx-decider-v1.3' || typeof body.state !== 'string' || entries.length !== 1)
+      throw new DecisionError('Munito requires one text choice question', 400);
+    const [id, q] = entries[0]!;
+    if (q.type !== 'choice' || !q.criteria || Array.isArray(q.criteria) || typeof q.criteria !== 'object')
+      throw new DecisionError('Munito requires named text choices', 400);
+    const choices = Object.entries(q.criteria).map(([value, description]) => ({value, description}));
+    if (choices.length < 2 || choices.some(c => !c.value || (c.description != null && typeof c.description !== 'string')))
+      throw new DecisionError('Munito requires at least two text choices', 400);
+    const result = await upstream(endpoints.munito + '/decisions', 'munito', {
+      method:'POST', redirect:'error', headers:{ Authorization:'Bearer '+cred.key, 'Content-Type':'application/json', 'munito-service-tier':'flex' },
+      body: JSON.stringify({ model, input:body.state, questions:[{type:'choice', instructions:q.instructions, choices}] }),
+    }, signal) as {model?:string;error?:unknown;answers?:{type?:string;choice?:string}[];usage?:unknown} | null;
+    const answer = result?.answers?.[0];
+    if (result?.error || result?.model !== model || result.answers?.length !== 1 || answer?.type !== 'choice' ||
+        !choices.some(c => c.value === answer.choice)) throw new DecisionError('Munito returned a substituted or invalid decision', 502);
+    return {answers:{[id]:{type:'choice',choice:answer.choice}}, usage:usageOf(result.usage)};
+  },
+  meganova: async (cred, model, body, signal) => {
+    const qs=Object.entries(body.questions);
+    if(model!==megaRankId || typeof body.state!=='string' || qs.length!==1) throw new DecisionError('This reranker takes one text relevance choice',400);
+    const [id,q]=qs[0]!;
+    if(q.type!=='choice' || !q.criteria || Array.isArray(q.criteria) || typeof q.criteria !== 'object') throw new DecisionError('Named text choices required',400);
+    const choices=Object.entries(q.criteria);
+    if(!choices.length || choices.some(([,v])=>v!=null && typeof v!=='string')) throw new DecisionError('Text choices required',400);
+    const result=await upstream(endpoints.meganova+'/rerank','meganova',{method:'POST',redirect:'error',headers:{Authorization:'Bearer '+cred.key,'Content-Type':'application/json'},body:JSON.stringify({model,query:[q.instructions,body.state].filter(Boolean).join('\\n'),documents:choices.map(([k,v])=>v?k+': '+v:k),top_n:1})},signal);
+    const ranks=parseMegaRanks(result,choices.length);
+    if(!ranks) throw new DecisionError('Invalid MegaNova ranking',502);
+    return {answers:{[id]:{type:'choice',choice:choices[ranks[0]!.index]![0]}},usage:{input_tokens:0,output_tokens:0}};
+  },
+  kilo: toolcallAdapter('kilo'),
   nutrient: async (cred, modelId, body, signal) => {
     if (!['nutrient-document-decision','nutrient-systemone'].includes(modelId)) throw new DecisionError('Unsupported Nutrient decision model', 400);
     const json = await upstream('https://api.nutrient.io/ai/v1/systemone', 'nutrient', {
@@ -331,7 +448,7 @@ const ADAPTERS: Record<string, Adapter> = {
   // Gemini Decisions uses input (not System One's state) and reports usage
   // under total_input_tokens. It is not a generateContent/chat model.
   google: async (cred, modelId, body, signal) => {
-    if (modelId !== 'gemini-decision-1') throw new DecisionError('Unsupported Google decision model', 400);
+    if (!['gemini-decision-1', 'gemini-decision-2'].includes(modelId)) throw new DecisionError('Unsupported Google decision model', 400);
     const json = await upstream('https://generativelanguage.googleapis.com/v1beta/decisions', 'google', {
       method: 'POST', redirect: 'error',
       headers: { 'x-goog-api-key': cred.key, 'Content-Type': 'application/json' },
@@ -528,6 +645,7 @@ const ADAPTERS: Record<string, Adapter> = {
   // OpenRouter serves decision models on its alpha decisions endpoint (not
   // under /api/v1), same System One body with the full model id.
   openrouter: async (cred, modelId, body, signal) => {
+    if (isToolcallDecision('openrouter',modelId)) return toolcallAdapter('openrouter')(cred,modelId,body,signal);
     const json = await upstream(
       'https://openrouter.ai/api/alpha/decisions',
       'openrouter',
@@ -807,7 +925,7 @@ function hasUsableKey(platform: string): boolean {
  *  any key of platform 'custom', so it checks that key specifically. */
 export function decisionsAvailable(): boolean {
   return allDecisionRows().some(r => {
-    if (r.enabled !== 1 || isClairic(r.model_id) || !ADAPTERS[r.platform]) return false;
+    if (r.enabled !== 1 || r.platform === 'nyckel' || isClairic(r.model_id) || !ADAPTERS[r.platform]) return false;
     if (r.platform === 'custom') {
       if (r.key_id == null) return false;
       return !!getDb()
@@ -909,7 +1027,7 @@ function decisionChain(model: string | undefined, skipPlatforms?: ReadonlySet<st
     if (!pinned) throw new DecisionError('Decision model is unavailable or turned off', 400);
     return [pinned];
   }
-  if (!model || model === 'auto') return skipPlatforms ? enabled.filter(r => !skipPlatforms.has(r.platform)) : enabled;
+  if (!model || model === 'auto') return enabled.filter(r => r.platform !== 'nyckel' && r.platform !== 'meganova' && !skipPlatforms?.has(r.platform));
   const pinned = enabled.filter(r => r.model_id === model);
   if (pinned.length === 0) {
     const known = allDecisionRows().some(r => r.model_id === model);

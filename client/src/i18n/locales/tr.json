@@ -38,7 +38,7 @@
     "serverUnreachableAfter": ").",
     "setupCode": "Kurulum kodu",
     "setupCodePlaceholder": "sunucu günlüklerinden kod",
-    "setupCodeHint": "Başka bir cihazdan kurulum, başlangıçta sunucu günlüklerine yazdırılan tek seferlik kodu gerektirir.",
+    "setupCodeHint": "Sunucu günlüklerindeki tek seferlik kodu girin.",
     "changePassword": "Şifre değiştir",
     "changeEmail": "E-posta değiştir",
     "forgotPassword": "Şifrenizi mi unuttunuz?",
@@ -69,7 +69,9 @@
     "oidcErrorNotAllowed": "Hesabının bu panoda oturum açma izni yok.",
     "oidcErrorUnverifiedEmail": "Oturum açmadan önce kimlik sağlayıcın e-posta adresini doğrulamalıdır.",
     "oidcErrorNoAccount": "Eşleşen bir hesap yok ve otomatik hesap oluşturma kapalı.",
-    "oidcErrorFailed": "Tek oturum açma başarısız oldu. Lütfen tekrar dene."
+    "oidcErrorFailed": "Tek oturum açma başarısız oldu. Lütfen tekrar dene.",
+    "serverUnreachableNotice": "Sunucuya ulaşılamıyor. Bu sayfadaki çalışmanız korunur.",
+    "reauthProxyTitle": "Proxy'yi değiştirmek için şifrenizi girin"
   },
   "common": {
     "save": "Kaydet",
@@ -180,14 +182,14 @@
     "updateNow": "Şimdi güncelle",
     "updatingContainer": "Yeni imaj çekiliyor ve yeniden başlatılıyor. FreeLLMAPI geri geldiğinde bu sayfa yenilenecek.",
     "updateNowFailed": "Güncelleyici isteği kabul etmedi. watchtower konteynerinin çalıştığından emin olun.",
-    "updateNowTimeout": "FreeLLMAPI 5 dakika sonra hâlâ yeniden başlamadı. watchtower konteynerinin günlüklerine bakın.",
     "injectSystemDate": "System date in prompt",
     "injectSystemDateHelp": "Prepend today’s UTC date (YYYY-MM-DD) to the system prompt so models query web search for current information. Skipped if the caller already includes a date. Off or Web search is recommended to preserve prompt caching.",
     "injectSystemDateOff": "Off",
     "injectSystemDateWebSearch": "Web search",
     "injectSystemDateAlways": "Always",
     "readyOnlyModels": "Yalnızca şu an çalışabilen modelleri listele",
-    "readyOnlyModelsHelp": "Model listesini yükleyen uygulamalar, örneğin Open WebUI, yalnızca şu anda istek alabilen modelleri görür. Bir model, mümkün olur olmaz yeniden görünür. Uygulama yine de tam listeyi isteyebilir."
+    "readyOnlyModelsHelp": "Model listesini yükleyen uygulamalar, örneğin Open WebUI, yalnızca şu anda istek alabilen modelleri görür. Bir model, mümkün olur olmaz yeniden görünür. Uygulama yine de tam listeyi isteyebilir.",
+    "updateNowSlow": "Her zamankinden uzun sürüyor. Bitince sayfa yeniden yüklenir."
   },
   "models": {
     "title": "Modeller",
@@ -210,7 +212,7 @@
     "monthlyTokenBudget": "Aylık token bütçesi",
     "remaining": "kalan",
     "used": "kullanılan",
-    "usedScopeHint": "Yalnızca bu takvim ayının başından bu yana yapılan sohbet istekleri; etkin zincirdeki tüm modeller (özel uç noktalar dâhil) toplanır. FreeLLMAPI dışından sağlayıcıya gönderdiğiniz trafik sayılmaz.",
+    "usedScopeHint": "Bu takvim ayının başından beri sohbet istekleri, yalnızca yayımlanmış aylık kotası olan modellerde. Tüm modeller birlikte {total} kullandı. FreeLLMAPI dışında bir sağlayıcıya gönderdiğiniz trafik sayılmaz.",
     "legendRemainingTitle": "{name} ({platform}) için kalan / aylık bütçe",
     "noPublishedQuota": "+{count} yayımlanmış kotası olmayan",
     "noPublishedQuotaTitle": "Bu modellerin belgelenmiş aylık token bütçesi yok; bu nedenle gösterilecek bir kalan miktar bulunmuyor.",
@@ -309,7 +311,24 @@
     "disableAll": "Tümünü kapat",
     "enableAllHint": "Gösterilen tüm modelleri açın, sonra kaydedin",
     "disableAllHint": "Gösterilen tüm modelleri kapatın, sonra kaydedin",
-    "enabledOfShown": "Gösterilen {shown} modelden {enabled} tanesi zincirde"
+    "enabledOfShown": "Gösterilen {shown} modelden {enabled} tanesi zincirde",
+    "egressHeading": "Ağ rotası",
+    "egressInherit": "Devral",
+    "egressDirect": "Doğrudan bağlantı",
+    "egressProxy": "Proxy üzerinden",
+    "egressProxyUrl": "Proxy veya VPN adresi",
+    "egressGlobalProxy": "genel proxy",
+    "egressViaProxy": "{host} proxy'si üzerinden",
+    "egressInheritNow": "Anahtar, sağlayıcı ve genel ayarları kullanır. Şu an: {route}.",
+    "egressProxyEmpty": "Boş bırakılırsa genel proxy adresi kullanılır.",
+    "egressHint": "Bu rotayı yalnızca bu sağlayıcının modeli kullanır. Durum kontrolleri ve yeniden denemeler de bunu kullanır.",
+    "egressTest": "Rotayı test et",
+    "egressTestOk": "Sağlayıcıya {ms} ms içinde ulaşıldı",
+    "egressTestFail": "Sağlayıcıya ulaşılamadı: {reason}",
+    "egressBadgeProxy": "Proxy",
+    "egressAccordion": "Proxy ayarları",
+    "egressInheritShort": "Devral ({route})",
+    "aliasMergeLoadFailed": "Kayıtlı takma adlar yüklenemedi. Düzenlemek için yeniden yükleyin."
   },
   "strategies": {
     "explore": "Ölçülmemiş modelleri keşfet",
@@ -320,7 +339,7 @@
     "keySelectionRoundRobin": "Sırayla",
     "keySelectionHint": "Aynı sağlayıcıdaki birden çok anahtar arasında nasıl seçim yapılacağı. Otomatik mevcut sırayı korur; En az kalan, anahtarları gözlenen kotaya göre sıralar ve en çok kotası kalanı önce dener. Sırayla, anahtarları her birine bir istek düşecek şekilde sırayla kullanır.",
     "cooldownCeiling": "En uzun otomatik bekleme süresi",
-    "cooldownCeilingHint": "Yönlendiricinin kendi tahminleri nedeniyle başarısız bir anahtar-model çiftini en fazla ne kadar süre devre dışı bırakabileceğini sınırlar. Süre normalde 2 dk, 10 dk, 1 sa ve 24 sa olarak artar; kredi veya kademe hatalarında bir gün devre dışı kalır. Sağlayıcının belirttiği yeniden deneme süreleri asla kısaltılmaz.",
+    "cooldownCeilingHint": "Yalnızca hız sınırı beklemelerine uygulanır. Yönlendiricinin kendi tahminleri nedeniyle başarısız bir anahtar-model çiftini en fazla ne kadar süre devre dışı bırakabileceğini sınırlar. Süre normalde 2 dk, 10 dk, 1 sa ve 24 sa olarak artar; kredi veya kademe hatalarında bir gün devre dışı kalır. Sağlayıcının belirttiği yeniden deneme süreleri asla kısaltılmaz.",
     "cooldownCeilingDefault": "Varsayılan (en fazla 24 sa)",
     "cooldownCeiling10m": "10 dakika",
     "cooldownCeiling1h": "1 saat",
@@ -565,6 +584,7 @@
     "pasteKeyPlaceholder": "anahtarı buraya yapıştırın",
     "pasteSeveral": "Birkaçını yapıştır",
     "keyOptionalHint": "İsteğe bağlı: anonim ücretsiz katman için boş bırakın (IP başına hız sınırlı) veya hesabınızı kullanmak için kendi anahtarınızı yapıştırın.",
+    "spacesTokenHint": "İsteğe bağlı: Seçili yayıncının Space’i belirtecinizi alır. Ücretsiz kişisel hesabınızdan yalnızca çıkarıma özel bir belirteç kullanın veya anonim erişim için boş bırakın.",
     "enable": "Etkinleştir",
     "noProviderKeys": "Henüz sağlayıcı anahtarı yok. Yönlendirmeyi başlatmak için yukarıya bir tane ekleyin.",
     "filterPlaceholder": "Sağlayıcıları veya anahtarları filtreleyin",
@@ -769,7 +789,13 @@
     "groupHandleCopyFailed": "Couldn't copy to the clipboard",
     "capUsagePercent": "{used} of {cap} ({pct}%)",
     "capWarning80": "Over 80% of this cap — the server logs a budget alert at this point.",
-    "capExhaustedWarning": "Cap reached — new requests are rejected until the monthly reset."
+    "capExhaustedWarning": "Cap reached — new requests are rejected until the monthly reset.",
+    "modelRoutes": "Kendi rotası olan modeller",
+    "modelRoutesHint": "Bu modeller yukarıdaki ayarları yok sayar. Model sayfasından değiştirin.",
+    "modelRoutesReset": "Sıfırla",
+    "modelRoutesResetAll": "Tümünü sıfırla",
+    "proxyInherited": "{source} üzerinden kullanılıyor. Korumak için alanı boş bırakın.",
+    "proxyFromEnvLocked": "{source} sunucuda ayarlı ve bu alanın önüne geçer."
   },
   "backups": {
     "title": "Yedekler",
@@ -894,7 +920,47 @@
     "sortHint": "Sıralama yalnızca yüklenen {count} satıra uygulanır",
     "cacheHitRate": "Önbellek isabet oranı",
     "cacheSavedTokens": "{tokens} token tasarruf edildi",
-    "cacheHitRateHint": "Sunucu başlatıldığından beri {hits} isabet, {misses} ıskalama · {requests} sağlayıcı çağrısından kaçınıldı"
+    "cacheHitRateHint": "Sunucu başlatıldığından beri {hits} isabet, {misses} ıskalama · {requests} sağlayıcı çağrısından kaçınıldı",
+    "wrapped": {
+      "button": "2026 Wrapped",
+      "new": "YENİ",
+      "title": "FreeLLMAPI Wrapped",
+      "retry": "Yeniden dene",
+      "error": "Wrapped özeti yüklenemedi.",
+      "emptyTitle": "Henüz etkinlik yok",
+      "video": {
+        "heading": "{year} Wrapped'ını oluştur",
+        "intro": "Yılından müzikli kısa bir video ve fotoğraflar. Sunucumuz bunu oluşturur ve sana freellmapi.co üzerinde özel bir bağlantı verir. Birkaç dakika sürer.",
+        "sendTotals": "İstek ve token toplamları",
+        "sendDaily": "Günlük istekler",
+        "sendTop": "İlk 5 model ve sağlayıcı",
+        "sendTried": "Kaç model denediğin",
+        "notPrompts": "Prompt veya yanıt yok",
+        "notEndpoints": "Özel uç nokta URL'si veya model adı yok",
+        "period": "{from} - {to} · {requests} istek",
+        "make": "Wrapped'ımı oluştur",
+        "sending": "Gönderiliyor…",
+        "sampleLabel": "Uydurma sayılarla örnek Wrapped videosu",
+        "empty": "Wrapped videonu oluşturmak için bu yıl birkaç istek gönder.",
+        "queueTitle": "Sıradasın",
+        "readyTitle": "Wrapped'ın hazır",
+        "queued": "Sırada {position}. kişisin. Yaklaşık {minutes} dk.",
+        "rendering": "Slaytların şimdi hazırlanıyor. Yaklaşık {minutes} dk.",
+        "ready": "İzlemek, videoyu indirmek ve fotoğrafları kaydetmek için aç.",
+        "failed": "Bizim tarafımızda bir sorun oluştu. Tekrar dene.",
+        "checking": "Durum kontrol ediliyor.",
+        "copy": "Bağlantıyı kopyala",
+        "shareNote": "Paylaşılacak bağlantı bu. Bağlantıya sahip herkes izleyebilir. {date} tarihinde sona erer.",
+        "shareNoteNoDate": "Paylaşılacak bağlantı bu. Bağlantıya sahip herkes izleyebilir.",
+        "open": "Wrapped'ımı aç",
+        "again": "Tekrar dene",
+        "errorLimit": "Bugün birkaç Wrapped oluşturdun. Yarın tekrar dene.",
+        "errorBusy": "Şu anda birçok kişi Wrapped oluşturuyor. Birkaç dakika sonra tekrar dene.",
+        "errorSend": "Wrapped hizmetine ulaşılamadı. Bağlantını kontrol edip tekrar dene."
+      }
+    },
+    "loadFailedTitle": "Analizler yüklenemedi",
+    "loadFailedDescription": "Sunucu yanıt vermedi. Verileriniz güvende."
   },
   "logs": {
     "title": "Günlükler",
@@ -968,6 +1034,7 @@
     "reasoningHigh": "Yüksek",
     "thinkingBudget": "Düşünme bütçesi",
     "errorTitle": "İstek başarısız oldu",
+    "saveFailed": "Bu sohbet kaydedilemedi.",
     "attach": "Dosya ekle",
     "addMenu": "Add files and tools",
     "attachTooMany": "Her mesajda en fazla {count} dosya ekleyebilirsiniz.",
@@ -1068,7 +1135,10 @@
     "searchPlaceholder": "Modellerde ara…",
     "providerFilterLabel": "Sağlayıcıya göre filtrele",
     "providerAll": "Tüm sağlayıcılar",
-    "noMatch": "Aramanızla eşleşen model yok."
+    "noMatch": "Aramanızla eşleşen model yok.",
+    "unavailableTitle": "Şu anda kullanılamıyor",
+    "unavailableHint": "Kapalı, anahtarsız veya birleşik bir modelin parçası. Fusion bunları atlar.",
+    "removeMember": "Kaldır"
   },
   "premium": {
     "title": "Premium",
@@ -1337,14 +1407,33 @@
     "strategyBalanced": "Balanced",
     "strategySmartest": "Smartest",
     "strategyFastest": "Fastest",
-    "strategyReliable": "Most reliable"
+    "strategyReliable": "Most reliable",
+    "rules": "Anahtar kelime kuralları",
+    "rulesHint": "Katalog modellerini adlarına göre bu zincire ekle",
+    "rulesInclude": "Adında şunu içeren modelleri ekle",
+    "rulesIncludePlaceholder": "coder, devstral",
+    "rulesExclude": "Şunu içeren adlar hariç",
+    "rulesExcludePlaceholder": "mini",
+    "rulesMatches": "Şu an eşleşen: {count}",
+    "rulesMore": "+{count} tane daha",
+    "rulesNone": "Bu kelimelerle eşleşen katalog modeli yok.",
+    "rulesNote": "Katalog güncellendiğinde eşleşen yeni modeller bu zincire eklenir. Kaldırdığınız model dışarıda kalır.",
+    "rulesSaved": "Ekler: {words}",
+    "rulesSavedHint": "Adında bu kelimeler geçen katalog modelleri bu zincire otomatik eklenir.",
+    "rulesFailed": "Anahtar kelime kuralları kaydedilemedi."
   },
   "updates": {
     "versionAvailable": "{version} sürümü kullanılabilir",
     "versionReady": "{version} sürümü yüklenmeye hazır",
     "releaseNotes": "Sürüm notları",
     "tryAgain": "Tekrar dene",
-    "offline": "İnternet bağlantınızı kontrol edip tekrar deneyin."
+    "offline": "İnternet bağlantınızı kontrol edip tekrar deneyin.",
+    "storeTitle": "Güncellemeler Microsoft Store'dan gelir",
+    "storeDetail": "Kurulum .exe dosyasını kullanmayın. Ayrı verilerle ikinci bir uygulama kurar.",
+    "openStore": "Store'u aç",
+    "checksOffTitle": "Güncelleme denetimleri kapalı",
+    "checksOffDetail": "Sunucuda FREELLMAPI_UPDATE_CHECK=off ayarlı.",
+    "checksOffSwitch": "Sunucu ayarı tarafından kapatıldı."
   },
   "search": {
     "tab": "Search",
@@ -1410,5 +1499,20 @@
     "tryConfidence": "%{value} emin",
     "tryServedBy": "{model} · {latency} ms",
     "exampleTitle": "Örnek istek"
+  },
+  "pausedKeys": {
+    "oneWithTime": "1 anahtar ücretsiz limitler nedeniyle duraklatıldı. {time} saatinde geri gelir.",
+    "manyWithTime": "{count} anahtar ücretsiz limitler nedeniyle duraklatıldı. {time} saatinde geri gelir.",
+    "manyFirstWithTime": "{count} anahtar ücretsiz limitler nedeniyle duraklatıldı. İlki {time} saatinde geri gelir.",
+    "oneNoTime": "1 anahtar ücretsiz limitler nedeniyle duraklatıldı. Kendiliğinden geri gelir.",
+    "manyNoTime": "{count} anahtar ücretsiz limitler nedeniyle duraklatıldı. Kendiliğinden geri gelir.",
+    "allNoCountWithTime": "Anahtarlarınız ücretsiz limitler nedeniyle duraklatıldı. İlki {time} saatinde geri gelir.",
+    "allNoCount": "Anahtarlarınız ücretsiz limitler nedeniyle duraklatıldı. Kendiliğinden geri gelir.",
+    "addMoreProviders": "Daha fazla sağlayıcı ekle",
+    "moreProvidersHint": "Daha fazla sağlayıcı, daha az duraklama demektir.",
+    "tryAdding": "İyi ücretsiz seçenekler:",
+    "keyPausedUntil": "{time} saatine kadar duraklatıldı",
+    "keyPaused": "Ücretsiz limit nedeniyle duraklatıldı",
+    "groupPaused": "{count} duraklatıldı"
   }
 }
