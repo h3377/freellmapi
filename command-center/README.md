@@ -20,12 +20,20 @@ Put `routines\<name>.json` beside `skills\`:
 `{"name":"daily","skill":"secret-checker","model":"haiku","effort":"low","task":"...","schedule":"Daily 08:00","enabled":true}`
 The card lists them with the last run and a **Run now** button (read-only tools only). It does not schedule anything; `schedule` is display text. Invalid files show as an error row.
 
+## Routine costs and weekly caps · تكلفة الروتين وسقفها (ARMS Routines L2)
+Every run now calls `claude -p ... --output-format json`. The server shows only the `result` text and writes the run's **cost (USD) and token count** into the audit line (`cost=0.620000\ttokens=41500`) and the run file's front matter. It still never writes the task text there.
+- The Routines card ranks routines by **cost over the last 7 days**, most expensive first, and shows a total for every run that week.
+- **Set cap** on a routine stores `"weekly_cap_usd": 4.0` in its JSON file. You can also write that key by hand. Once the last 7 days reach the cap, **Run now**, `POST /api/routines/run` (409) and `run_routine.py` (exit 4) all refuse to run it. It frees up again as old runs leave the 7-day window, or when you raise or remove the cap.
+- The cap is checked **before** a run starts, so one run can go a little past it. That run then blocks the next one.
+- The cost is what `claude` reports. On a subscription plan it is the API-price equivalent, not a bill, but it is still the right number to compare routines with.
+- Older audit lines (without `cost=`) count as runs with no cost.
+
 ## Claude Desktop / Task Scheduler (command line)
 ```bash
 python run_routine.py list
 python run_routine.py daily
 ```
-Takes a routine name only. Same limits as the page (read-only tools, timeout, size cap, audit line, one job at a time, shared lock). Exit codes: 0 ok, 1 failed/timeout, 2 unknown/invalid/disabled/usage, 3 another job running.
+Takes a routine name only. Same limits as the page (read-only tools, timeout, size cap, audit line, one job at a time, shared lock). Exit codes: 0 ok, 1 failed/timeout, 2 unknown/invalid/disabled/usage, 3 another job running, 4 weekly cost cap reached.
 In Claude Desktop, create a scheduled task whose prompt is: run `python C:\Users\h3300\.claude\command-center\run_routine.py daily` and report the output.
 
 ## AI tracker (fetch script + skill + routine)

@@ -145,6 +145,13 @@ function RoutineCard({ routine, onRefresh }: { routine: api.Routine; onRefresh: 
   const { output } = useJob(job, () => { setJob(null); onRefresh(); });
   const running = job !== null;
   const usable = routine.enabled && !routine.error;
+  const [editCap, setEditCap] = useState(false), [capText, setCapText] = useState(routine.weekly_cap_usd ? String(routine.weekly_cap_usd) : '');
+  const cap = routine.weekly_cap_usd, week = routine.week;
+  const saveCap = async (value: number | null) => {
+    setError('');
+    if (value !== null && !(value > 0 && value <= 1000)) { setError('Cap must be above $0 and at most $1000.'); return; }
+    try { await api.setRoutineCap(routine.name, value); setEditCap(false); onRefresh(); } catch (e) { setError(errText(e)); }
+  };
   return (
     <div className={`routine-card ${!usable ? 'disabled-routine' : ''}`}>
       <div className="routine-title"><strong>{routine.name}</strong><span className={`enabled-dot ${usable ? 'on' : ''}`} /></div>
@@ -154,10 +161,34 @@ function RoutineCard({ routine, onRefresh }: { routine: api.Routine; onRefresh: 
         <span><Clock size={11} />{routine.schedule || 'manual'}</span>
         <Pill status={routine.error ? 'invalid' : routine.enabled ? 'enabled' : 'disabled'} />
       </div>
+      {!routine.error && (
+        <div className="routine-cost">
+          <div className="routine-cost-line">
+            <span title={`${week.tokens} tokens in the last 7 days`}><strong>{api.usd(week.cost_usd)}</strong> this week · {week.runs} {week.runs === 1 ? 'run' : 'runs'} · {api.compact(week.tokens)} tokens</span>
+            <button className="text-button" aria-label={`Weekly cap for ${routine.name}`} onClick={() => setEditCap((v) => !v)}>
+              {cap ? `cap ${api.usd(cap)}` : 'Set cap'}
+            </button>
+          </div>
+          {cap !== null && (
+            <div className={`progress-track ${routine.cap_reached ? 'over' : ''}`}>
+              <progress aria-label={`${routine.name} weekly cost against its cap`} max={cap} value={Math.min(week.cost_usd, cap)} />
+            </div>
+          )}
+          {routine.cap_reached && <p className="routine-error">Weekly cap reached. Runs are blocked until older runs leave the 7-day window, or you raise the cap.<br /><span dir="rtl">بلغ الحد الأسبوعي.</span></p>}
+          {editCap && (
+            <form className="cap-editor" onSubmit={(e) => { e.preventDefault(); void saveCap(Number(capText)); }}>
+              <label>$<input aria-label={`Cap in dollars for ${routine.name}`} inputMode="decimal" value={capText} onChange={(e) => setCapText(e.target.value)} placeholder="4.00" /></label>
+              <span className="micro">/ week</span>
+              <button className="text-button" type="submit">Save</button>
+              {cap !== null && <button className="text-button" type="button" onClick={() => void saveCap(null)}>Remove</button>}
+            </form>
+          )}
+        </div>
+      )}
       <div className="routine-actions">
         <Pill status={running ? 'running' : routine.last_run?.status ?? null} />
         {routine.last_run && !running && <span className="micro">{routine.last_run.time}</span>}
-        <button className="text-button" disabled={running || !usable} aria-label={`Run ${routine.name} now`}
+        <button className="text-button" disabled={running || !usable || routine.cap_reached} aria-label={`Run ${routine.name} now`}
           onClick={async () => { setError(''); try { setJob((await api.runRoutine(routine.name)).job_id); } catch (e) { setError(errText(e)); } }}>
           <Play size={10} />Run now
         </button>
@@ -174,7 +205,7 @@ function RoutineCard({ routine, onRefresh }: { routine: api.Routine; onRefresh: 
 
 export function Dashboard() {
   const { data } = useSuspenseQuery(cockpitQuery);
-  const [today, setToday] = useState(data.today), [health, setHealth] = useState(data.health), [routines, setRoutines] = useState(data.routines.routines);
+  const [today, setToday] = useState(data.today), [health, setHealth] = useState(data.health), [routines, setRoutines] = useState(data.routines.routines), [weekTotal, setWeekTotal] = useState(data.routines.week_total);
   const [artifacts, setArtifacts] = useState(data.artifacts.items), [note, setNote] = useState(data.note.text), [saved, setSaved] = useState(data.note.saved);
   const [clock, setClock] = useState(() => new Date()), [focused, setFocused] = useState<string | null>(null);
   const [skillSearch, setSkillSearch] = useState(''), [openSkill, setOpenSkill] = useState<string | null>(null), [artifactSearch, setArtifactSearch] = useState('');
@@ -187,7 +218,7 @@ export function Dashboard() {
   const refresh = async () => {
     try {
       const [t, r, a] = await Promise.all([api.getToday(), api.getRoutines(), api.getArtifacts(artifactSearch)]);
-      setToday(t); setRoutines(r.routines); setArtifacts(a.items);
+      setToday(t); setRoutines(r.routines); setWeekTotal(r.week_total); setArtifacts(a.items);
     } catch (e) { setBanner(errText(e)); }
   };
   const save = async () => {
@@ -324,6 +355,9 @@ export function Dashboard() {
           </section>
           <section className="panel routines-panel">
             <Heading icon={<Repeat2 size={15} />} english="ROUTINES" arabic="الروتين" extra={<span className="count-badge">{routines.length}</span>} />
+            <p className="routines-total micro" title="All runs in the last 7 days, routines and manual skills">
+              Last 7 days · {api.usd(weekTotal.cost_usd)} · {weekTotal.runs} runs · {api.compact(weekTotal.tokens)} tokens · most expensive first
+            </p>
             <div className="routine-list">
               {routines.map((r) => <RoutineCard key={r.name} routine={r} onRefresh={() => void refresh()} />)}
               {!routines.length && <p className="empty">No routines yet.</p>}

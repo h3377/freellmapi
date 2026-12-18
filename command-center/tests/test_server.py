@@ -33,6 +33,12 @@ if "SPAWN" in prompt:
     time.sleep(30)
 if "SLEEP" in prompt:
     time.sleep(30)
+if "JSONOUT" in prompt:
+    import json
+    print(json.dumps({{"type": "result", "subtype": "success", "is_error": False, "result": "REAL-RESULT",
+                      "total_cost_usd": 0.25, "usage": {{"input_tokens": 100, "output_tokens": 50,
+                      "cache_creation_input_tokens": 10, "cache_read_input_tokens": 40}}}}))
+    sys.exit(0)
 if "FLOOD" in prompt:
     sys.stdout.write("x" * 100000)
     sys.stdout.flush()
@@ -760,3 +766,88 @@ def test_brain_has_prev_week(cc):
     _, client, _ = cc
     m = client.get("/api/brain").json()["metrics"]
     assert "prev_7d" in m and "recent_7d" in m
+
+
+# ---------------------------------------------------------------- cost tracking and caps
+def test_parse_result_unwraps_json_and_ignores_other_text(cc):
+    server, _, _ = cc
+    text, usage = server.parse_result(json.dumps({"type": "result", "result": "hi", "total_cost_usd": 0.5,
+                                                  "usage": {"input_tokens": 3, "output_tokens": True}}))
+    assert text == "hi" and usage == {"cost_usd": 0.5, "tokens": 3}
+    assert server.parse_result("plain words") == ("plain words", None)
+    assert server.parse_result("[1, 2]") == ("[1, 2]", None)
+    text, usage = server.parse_result(json.dumps({"type": "result", "subtype": "error_max_turns",
+                                                  "total_cost_usd": -1}))
+    assert "error_max_turns" in text and usage["cost_usd"] == 0.0
+
+
+def test_run_records_cost_in_audit_and_run_file(cc):
+    server, client, _ = cc
+    job = wait_job(client, run(client, task="JSONOUT please").json()["job_id"])
+    assert job["status"] == "done" and job["output"] == "REAL-RESULT"
+    line = (server.AUDIT_LOG).read_text(encoding="utf-8").strip().splitlines()[-1]
+    assert "\tcost=0.250000\ttokens=200" in line and "JSONOUT" not in line
+    runs = [p for p in server.RUNS_DIR.glob("*.md")]
+    assert any("cost_usd: 0.250000" in p.read_text(encoding="utf-8") for p in runs)
+
+
+def _routine_run(client, name="daily"):
+    return client.post("/api/routines/run", json={"name": name})
+
+
+def test_weekly_usage_sorting_and_cap_blocks_runs(cc):
+    server, client, home = cc
+    daily = json.loads((home / "routines" / "daily.json").read_text(encoding="utf-8"))
+    daily["task"] = "JSONOUT " + daily["task"]
+    (home / "routines" / "daily.json").write_text(json.dumps(daily), encoding="utf-8")
+    old = "2000-01-01T00:00:00+00:00\tskill=x\tmodel=haiku\texit=0\troutine=off\tcost=9.000000\ttokens=5\n"
+    server.RUNS_DIR.mkdir(parents=True, exist_ok=True)
+    server.AUDIT_LOG.write_text(old, encoding="utf-8")
+    wait_job(client, _routine_run(client).json()["job_id"])
+    body = client.get("/api/routines").json()
+    first = body["routines"][0]
+    assert first["name"] == "daily" and first["week"] == {"cost_usd": 0.25, "tokens": 200, "runs": 1}
+    assert body["week_total"]["cost_usd"] == 0.25  # the 2000 line is outside the week
+    assert first["weekly_cap_usd"] is None and first["cap_reached"] is False
+
+    r = client.post("/api/routines/cap", json={"name": "daily", "weekly_cap_usd": 0.2})
+    assert r.status_code == 200 and r.json()["weekly_cap_usd"] == 0.2
+    saved = json.loads((home / "routines" / "daily.json").read_text(encoding="utf-8"))
+    assert saved["weekly_cap_usd"] == 0.2 and saved["task"] == daily["task"]
+    assert client.get("/api/routines").json()["routines"][0]["cap_reached"] is True
+    r = _routine_run(client)
+    assert r.status_code == 409 and "cap" in r.json()["detail"]
+
+    sys.modules.pop("run_routine", None)
+    import run_routine
+    assert run_routine.main(["run_routine.py", "daily"]) == 4
+
+    assert client.post("/api/routines/cap", json={"name": "daily", "weekly_cap_usd": None}).status_code == 200
+    assert "weekly_cap_usd" not in json.loads((home / "routines" / "daily.json").read_text(encoding="utf-8"))
+    assert _routine_run(client).status_code == 200
+
+
+def test_cap_validation(cc):
+    server, client, home = cc
+    for bad in (0, -1, 1001):
+        assert client.post("/api/routines/cap", json={"name": "daily", "weekly_cap_usd": bad}).status_code == 400
+    assert client.post("/api/routines/cap", json={"name": "badmodel", "weekly_cap_usd": 1}).status_code == 400
+    assert client.post("/api/routines/cap", json={"name": "../x", "weekly_cap_usd": 1}).status_code == 400
+    r = client.post("/api/routines/cap", json={"name": "daily", "weekly_cap_usd": 1},
+                    headers={"X-Token": "wrong"})
+    assert r.status_code == 401
+    good = json.loads((home / "routines" / "daily.json").read_text(encoding="utf-8"))
+    (home / "routines" / "capbad.json").write_text(json.dumps({**good, "name": "capbad", "weekly_cap_usd": True}),
+                                                    encoding="utf-8")
+    rows = {r["name"]: r for r in client.get("/api/routines").json()["routines"]}
+    assert "weekly_cap_usd" in rows["capbad"]["error"]
+
+
+def test_overwrite_keeps_cap(cc):
+    server, client, home = cc
+    body = {"name": "keepme", "skill": "secret-checker", "model": "haiku", "effort": "low", "task": "t", "schedule": "x"}
+    assert client.post("/api/routines/save", json=body).status_code == 200
+    assert client.post("/api/routines/cap", json={"name": "keepme", "weekly_cap_usd": 2}).status_code == 200
+    assert client.post("/api/routines/save", json={**body, "task": "t2", "overwrite": True}).status_code == 200
+    saved = json.loads((home / "routines" / "keepme.json").read_text(encoding="utf-8"))
+    assert saved["weekly_cap_usd"] == 2 and saved["task"] == "t2"

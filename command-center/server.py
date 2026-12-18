@@ -11,6 +11,7 @@ Security model (same pattern as local_agent/webchat.py):
 from __future__ import annotations
 
 import hmac
+import math
 import os
 import re
 import secrets
@@ -21,7 +22,7 @@ import sys
 import threading
 import time
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -58,6 +59,7 @@ MAX_ROUTINE_BYTES = 16 * 1024
 AUDIT_TAIL_BYTES = 500 * 1024
 ARTIFACT_ID_RE = re.compile(r"^[0-9a-f]{32}$")
 MAX_ARTIFACT_SCAN = 500
+MAX_WEEKLY_CAP_USD = 1000
 MAX_ARTIFACT_READ = 256 * 1024
 SEARCH_READ_BYTES = 64 * 1024
 FETCH_NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}\.py$")
@@ -137,12 +139,15 @@ def _kill_tree(proc: subprocess.Popen) -> None:
         pass
 
 
-def _audit(skill: str, model: str, exit_code: int | str, routine: str = "") -> None:
+def _audit(skill: str, model: str, exit_code: int | str, routine: str = "",
+           usage: dict[str, Any] | None = None) -> None:
     RUNS_DIR.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now(timezone.utc).isoformat(timespec="seconds")
     line = f"{stamp}\tskill={skill}\tmodel={model}\texit={exit_code}"
     if routine:
         line += f"\troutine={routine}"
+    if usage:  # numbers only: cost and token counts, never the task or the output
+        line += f"\tcost={usage['cost_usd']:.6f}\ttokens={usage['tokens']}"
     line += "\n"
     with AUDIT_LOG.open("a", encoding="utf-8", newline="\n") as fh:
         fh.write(line)
@@ -258,24 +263,85 @@ def scan_skills() -> list[dict[str, Any]]:
     return skills
 
 
-def last_run_for(name: str) -> dict[str, Any] | None:
-    """Most recent audit entry for a routine (tail of the log only)."""
+def _audit_entries() -> list[dict[str, str]]:
+    """Parsed lines from the tail of the audit log: {"time", "skill", "model", "exit", "routine"?, "cost"?, ...}."""
     if not AUDIT_LOG.is_file():
-        return None
+        return []
     with AUDIT_LOG.open("rb") as fh:
         fh.seek(0, os.SEEK_END)
         size = fh.tell()
         fh.seek(max(size - AUDIT_TAIL_BYTES, 0))
         tail = fh.read().decode("utf-8", errors="replace")
-    found = None
+    entries = []
     for line in tail.split("\n"):
         parts = line.split("\t")
-        if len(parts) >= 5 and parts[4] == f"routine={name}":
-            found = {"time": parts[0], "exit_code": parts[3].removeprefix("exit=")}
+        if len(parts) < 4:
+            continue
+        entry = {"time": parts[0]}
+        for part in parts[1:]:
+            key, sep, value = part.partition("=")
+            if sep:
+                entry[key] = value
+        entries.append(entry)
+    return entries
+
+
+def last_run_for(name: str) -> dict[str, Any] | None:
+    """Most recent audit entry for a routine (tail of the log only)."""
+    found = None
+    for entry in _audit_entries():
+        if entry.get("routine") == name:
+            found = {"time": entry["time"], "exit_code": entry.get("exit", "")}
     if found:
         found["status"] = ("done" if found["exit_code"] == "0"
                            else "stopped" if found["exit_code"] == "stopped" else "failed")
     return found
+
+
+def _as_number(value: str | None) -> float:
+    try:
+        number = float(value) if value is not None else 0.0
+    except ValueError:
+        return 0.0
+    return number if math.isfinite(number) and number >= 0 else 0.0
+
+
+def week_usage() -> dict[str, Any]:
+    """Cost, tokens and runs over the last 7 days, per routine and in total (from the audit log)."""
+    since = datetime.now(timezone.utc) - timedelta(days=7)
+    per: dict[str, dict[str, Any]] = {}
+    total = {"cost_usd": 0.0, "tokens": 0, "runs": 0}
+    for entry in _audit_entries():
+        try:
+            when = datetime.fromisoformat(entry["time"])
+        except ValueError:
+            continue
+        if when.tzinfo is None or when < since:
+            continue
+        cost, tokens = _as_number(entry.get("cost")), int(_as_number(entry.get("tokens")))
+        buckets = [total]
+        if entry.get("routine"):
+            buckets.append(per.setdefault(entry["routine"], {"cost_usd": 0.0, "tokens": 0, "runs": 0}))
+        for bucket in buckets:
+            bucket["cost_usd"] += cost
+            bucket["tokens"] += tokens
+            bucket["runs"] += 1
+    for bucket in [total, *per.values()]:
+        bucket["cost_usd"] = round(bucket["cost_usd"], 4)
+    return {"total": total, "routines": per}
+
+
+def cap_reached(routine: dict[str, Any], usage: dict[str, Any] | None = None) -> bool:
+    cap = routine.get("weekly_cap_usd")
+    if cap is None:
+        return False
+    usage = usage if usage is not None else week_usage()
+    return usage["routines"].get(routine["name"], {}).get("cost_usd", 0.0) >= cap
+
+
+def _valid_cap(value: Any) -> bool:
+    return (isinstance(value, (int, float)) and not isinstance(value, bool)
+            and math.isfinite(value) and 0 < value <= MAX_WEEKLY_CAP_USD)
 
 
 def _fetch_script(skill: str, name: str) -> Path | None:
@@ -339,8 +405,12 @@ def scan_routines() -> list[dict[str, Any]]:
             enabled = data.get("enabled", True)
             if not isinstance(enabled, bool):
                 raise ValueError("bad enabled")
+            cap = data.get("weekly_cap_usd")
+            if cap is not None and not _valid_cap(cap):
+                raise ValueError(f"bad weekly_cap_usd (a number above 0, at most {MAX_WEEKLY_CAP_USD})")
             entry.update(skill=skill, model=model, effort=effort, task=task,
-                         schedule=schedule, enabled=enabled, fetch=fetch)
+                         schedule=schedule, enabled=enabled, fetch=fetch,
+                         weekly_cap_usd=float(cap) if cap is not None else None)
         except (ValueError, OSError) as exc:  # json.JSONDecodeError is a ValueError
             entry["error"] = str(exc)[:120]
         out.append(entry)
@@ -413,6 +483,7 @@ def execute_claude(job_id: str, skill: str, model: str, effort: str, prompt: str
         "--model", model,
         "--allowedTools", *tools,
         "--max-turns", str(MAX_TURNS),
+        "--output-format", "json",  # one result object with the cost and token counts
     ]
     status, exit_code, out = "error", "n/a", b""
     truncated = timed_out = False
@@ -463,31 +534,60 @@ def execute_claude(job_id: str, skill: str, model: str, effort: str, prompt: str
     except Exception as exc:  # noqa: BLE001 - surfaced to the UI as text only
         out = f"runner error: {type(exc).__name__}".encode()
     text = out.decode("utf-8", errors="replace")
+    usage = None
+    if not truncated and status in ("done", "failed"):
+        text, usage = parse_result(text)
     if truncated:
         text += "\n\n[output truncated at %d KB]" % (MAX_OUTPUT_BYTES // 1024)
     if status == "stopped":
         text += "\n\n[stopped by user]"
     elif timed_out:
         text += "\n\n[stopped: timeout after %d s]" % JOB_TIMEOUT_S
-    _save_run(job_id, skill, model, status, exit_code, routine, text)
+    _save_run(job_id, skill, model, status, exit_code, routine, text, usage)
     return status, exit_code, text
 
 
+def parse_result(raw: str) -> tuple[str, dict[str, Any] | None]:
+    """Unwrap `claude -p --output-format json`: (result text, {"cost_usd", "tokens"}).
+    Anything that is not that JSON object comes back unchanged, with no usage."""
+    import json
+
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        return raw, None
+    if not isinstance(data, dict) or data.get("type") != "result":
+        return raw, None
+    result = data.get("result")
+    text = result if isinstance(result, str) else f"[claude ended without a result: {str(data.get('subtype', 'unknown'))[:40]}]"
+    cost = data.get("total_cost_usd", data.get("cost_usd"))
+    usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
+    tokens = 0
+    for key in ("input_tokens", "output_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"):
+        value = usage.get(key)
+        if isinstance(value, int) and not isinstance(value, bool) and 0 <= value < 10**10:
+            tokens += value
+    if not (isinstance(cost, (int, float)) and not isinstance(cost, bool) and math.isfinite(cost) and 0 <= cost < 10**4):
+        cost = 0.0
+    return text, {"cost_usd": float(cost), "tokens": tokens}
+
+
 def _save_run(job_id: str, skill: str, model: str, status: str, exit_code: int | str,
-              routine: str, text: str) -> None:
+              routine: str, text: str, usage: dict[str, Any] | None = None) -> None:
     """runs/<id>.md with a small front-matter header (so a later Artifacts view can index it) + audit line."""
     header = (
         "---\n"
         f"time: {datetime.now(timezone.utc).isoformat(timespec='seconds')}\n"
         f"skill: {skill}\nmodel: {model}\nroutine: {routine}\nstatus: {status}\nexit: {exit_code}\n"
-        "---\n\n"
+        + (f"cost_usd: {usage['cost_usd']:.6f}\ntokens: {usage['tokens']}\n" if usage else "")
+        + "---\n\n"
     )
     try:
         RUNS_DIR.mkdir(parents=True, exist_ok=True)
         (RUNS_DIR / f"{job_id}.md").write_text(header + text, encoding="utf-8", newline="\n")
     except OSError:
         pass
-    _audit(skill, model, exit_code, routine)
+    _audit(skill, model, exit_code, routine, usage)
 
 
 def run_fetch(job_id: str, skill: str, fetch: str) -> tuple[str, str]:
@@ -727,10 +827,46 @@ class RoutineRunRequest(BaseModel):
 @app.get("/api/routines")
 def api_routines() -> dict[str, Any]:
     routines = scan_routines()
+    usage = week_usage()
+    empty = {"cost_usd": 0.0, "tokens": 0, "runs": 0}
     for r in routines:
         r.pop("task", None)  # task text stays server-side
         r["last_run"] = None if r["error"] else last_run_for(r["name"])
-    return {"routines": routines}
+        r["week"] = usage["routines"].get(r["name"], empty)
+        r["cap_reached"] = False if r["error"] else cap_reached(r, usage)
+    # most expensive first, so the routine worth trimming is on top
+    routines.sort(key=lambda r: (-r["week"]["cost_usd"], r["name"].lower()))
+    return {"routines": routines, "week_total": usage["total"]}
+
+
+class RoutineCapRequest(BaseModel):
+    name: str = Field(max_length=64)
+    weekly_cap_usd: float | None = None
+
+
+@app.post("/api/routines/cap")
+def api_routines_cap(req: RoutineCapRequest) -> dict[str, Any]:
+    """Set or clear one routine's weekly cost cap. Rewrites only that key in its own file."""
+    import json
+
+    if req.weekly_cap_usd is not None and not _valid_cap(req.weekly_cap_usd):
+        raise HTTPException(400, f"cap must be above 0 and at most {MAX_WEEKLY_CAP_USD}")
+    match = next((r for r in scan_routines() if r["name"] == req.name and not r["error"]), None)
+    if match is None:
+        raise HTTPException(400, "unknown or invalid routine")
+    target = ROUTINES_DIR / match["file"]
+    if target.is_symlink() or not target.is_file():
+        raise HTTPException(400, "unknown or invalid routine")
+    data = json.loads(_read_capped(target, MAX_ROUTINE_BYTES))
+    if req.weekly_cap_usd is None:
+        data.pop("weekly_cap_usd", None)
+    else:
+        data["weekly_cap_usd"] = round(req.weekly_cap_usd, 2)
+    tmp = target.with_suffix(".json.tmp")
+    tmp.unlink(missing_ok=True)
+    tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8", newline="\n")
+    os.replace(tmp, target)
+    return {"name": req.name, "weekly_cap_usd": data.get("weekly_cap_usd")}
 
 
 @app.post("/api/routines/run")
@@ -740,6 +876,8 @@ def api_routines_run(req: RoutineRunRequest) -> dict[str, Any]:
         raise HTTPException(400, "unknown or invalid routine")
     if not match["enabled"]:
         raise HTTPException(400, "routine is disabled")
+    if cap_reached(match):
+        raise HTTPException(409, "weekly cost cap reached for this routine")
     job_id = _start_job(match["skill"], match["model"], match["effort"], match["task"],
                         tools_for(match["skill"], False), routine=match["name"], fetch=match.get("fetch"))
     return {"job_id": job_id}
@@ -1088,6 +1226,9 @@ def api_routines_save(req: SaveRoutineRequest) -> dict[str, Any]:
         raise HTTPException(409, "routine file already exists")
     data = {"name": req.name, "skill": req.skill, "model": req.model, "effort": req.effort,
             "task": req.task, "schedule": req.schedule, "enabled": True}
+    old = next((r for r in scan_routines() if r["file"] == target.name and not r["error"]), None)
+    if old and old.get("weekly_cap_usd") is not None:
+        data["weekly_cap_usd"] = old["weekly_cap_usd"]  # overwriting keeps the cap
     tmp = target.with_suffix(".json.tmp")
     tmp.unlink(missing_ok=True)  # never write through a leftover file or link
     tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8", newline="\n")

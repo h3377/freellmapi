@@ -7,7 +7,9 @@ export type Skill = { name: string; description: string; write_tools: string[]; 
 export type Routine = {
   name: string; skill: string; model: string; effort: string; schedule: string; enabled: boolean;
   error: string | null; last_run: { status: string; time: string; exit: string | number | null } | null;
+  week: Usage; weekly_cap_usd: number | null; cap_reached: boolean;
 };
+export type Usage = { cost_usd: number; tokens: number; runs: number };
 export type RunInput = { skill: string; model: string; effort: string; task: string; allow_write: boolean };
 export type HealthItem = { name: string; group: string; state: 'present' | 'missing' };
 
@@ -105,14 +107,19 @@ export const runSkill = (input: RunInput) =>
 
 type RoutineRaw = Omit<Routine, 'last_run'> & { last_run: { status: string; time: string; exit_code: string } | null };
 export async function getRoutines() {
-  const r = await call<{ routines: RoutineRaw[] }>('/api/routines');
+  const r = await call<{ routines: RoutineRaw[]; week_total: Usage }>('/api/routines');
   return {
+    week_total: r.week_total,
     routines: r.routines.map((x) => ({
       ...x, error: x.error || null,
       last_run: x.last_run ? { status: x.last_run.status, time: hhmm(x.last_run.time), exit: x.last_run.exit_code } : null,
     })) as Routine[],
   };
 }
+export const setRoutineCap = (name: string, weekly_cap_usd: number | null) =>
+  post<{ name: string; weekly_cap_usd: number | null }>('/api/routines/cap', { name, weekly_cap_usd });
+export const usd = (n: number) => (n > 0 && n < 0.01 ? '<$0.01' : `$${n.toFixed(2)}`);
+export const compact = (n: number) => (n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n >= 1e3 ? `${Math.round(n / 1e3)}k` : `${n}`);
 export const runRoutine = (name: string) => post<{ job_id: string }>('/api/routines/run', { name });
 export const saveRoutine = (input: { name: string; skill: string; model: string; effort: string; task: string; schedule: string; overwrite?: boolean }) =>
   post<{ name: string }>('/api/routines/save', input);
