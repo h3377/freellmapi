@@ -4,7 +4,7 @@ module cpu_tb;
     wire halted;
     integer errors = 0, cycles = 0;
 
-    cpu_top #(.PROGRAM("program.hex")) dut (.clk(clk), .rst(rst), .halted(halted));
+    cpu_top dut (.clk(clk), .rst(rst), .halted(halted));
     always #5 clk = ~clk;
 
     task expect_reg(input integer n, input [7:0] exp);
@@ -17,7 +17,7 @@ module cpu_tb;
     endtask
 
     initial begin
-        $dumpfile("cpu_tb.vcd"); $dumpvars(0, cpu_tb);
+        $dumpfile("dump.vcd"); $dumpvars(0, cpu_tb);
         repeat (2) @(posedge clk);
         rst = 0;
         while (!halted && cycles < 200) begin @(posedge clk); cycles = cycles + 1; end

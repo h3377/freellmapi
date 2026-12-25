@@ -1,5 +1,5 @@
 // Minimal single-cycle CPU: PC + imem + control + regfile_4x8 + ALU.
-module cpu_top #(parameter PROGRAM = "program.hex") (
+module cpu_top (
     input wire clk,
     input wire rst,
     output wire halted
@@ -15,8 +15,9 @@ module cpu_top #(parameter PROGRAM = "program.hex") (
     wire reg_write, alu_op, sel_imm, branch_z, halt;
     wire [7:0] rdata1, rdata2, alu_y;
     wire alu_zero;
+    reg  halted_q;
 
-    imem #(.FILE(PROGRAM)) im (.addr(pc), .instr(instr));
+    imem im (.addr(pc), .instr(instr));
     control_unit cu (.opcode(opcode), .reg_write(reg_write), .alu_op(alu_op),
                      .sel_imm(sel_imm), .branch_z(branch_z), .halt(halt));
 
@@ -28,7 +29,6 @@ module cpu_top #(parameter PROGRAM = "program.hex") (
 
     wire take_branch = branch_z & (rdata1 == 8'h00);
 
-    reg halted_q;
     assign halted = halted_q;
 
     always @(posedge clk) begin
